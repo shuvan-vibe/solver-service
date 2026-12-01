@@ -92,12 +92,7 @@ jobs:
           python -m pip install --upgrade pip wheel setuptools
           pip install -r requirements.txt python-xlib
 
-      - name: Install cloudflared
-        run: |
-          curl -L 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64' -o cloudflared
-          chmod +x cloudflared
-
-      - name: Start solver + tunnel
+      - name: Start solver (MongoDB RPC queue)
         env:
           SOLVER_API_KEY: ${{ secrets.SOLVER_API_KEY }}
           SOLVER_NETWORK_MODE: ${{ secrets.SOLVER_NETWORK_MODE || 'direct' }}
@@ -110,34 +105,13 @@ jobs:
           XRAY_DIR: ${{ github.workspace }}/vendor/xray
         run: |
           set -u
-
-          nohup ./cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > cloudflared.log 2>&1 &
-          disown || true
-
-          URL=""
-          for i in $(seq 1 60); do
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' cloudflared.log | head -1 || true)
-            if [ -n "$URL" ]; then break; fi
-            sleep 2
-          done
-
-          if [ -z "$URL" ]; then
-            echo "Could not obtain a cloudflared URL"
-            cat cloudflared.log
-            exit 1
-          fi
-
-          echo "Solver public URL: $URL"
-          echo "SOLVER_PUBLIC_URL=$URL" >> "$GITHUB_ENV"
-          export SOLVER_PUBLIC_URL="$URL"
-
           nohup python main.py > solver.log 2>&1 &
           SOLVER_PID=$!
           echo "SOLVER_PID=$SOLVER_PID" >> "$GITHUB_ENV"
 
           READY=0
           for i in $(seq 1 60); do
-            if curl -fsS -H "X-API-Key: $SOLVER_API_KEY" "$URL/health" > /tmp/health.json 2>/dev/null; then
+            if curl -fsS -H "X-API-Key: $SOLVER_API_KEY" "http://127.0.0.1:8080/health" > /tmp/health.json 2>/dev/null; then
               READY=1
               break
             fi
@@ -153,7 +127,7 @@ jobs:
           echo "Health:"
           cat /tmp/health.json
           {
-            echo "### Solver health"
+            echo "### Solver health (MongoDB Queue RPC)"
             echo '```json'
             cat /tmp/health.json
             echo '```'
@@ -168,7 +142,7 @@ jobs:
         run: |
           set +e
           RESULT=$(curl -sS --max-time 240 -H "X-API-Key: $SOLVER_API_KEY" \
-            "$SOLVER_PUBLIC_URL/getSocpublicToken")
+            "http://127.0.0.1:8080/getSocpublicToken")
           echo "$RESULT" | tee solve-test.json
 
           {
@@ -193,7 +167,6 @@ jobs:
           path: |
             solve-test.json
             solver.log
-            cloudflared.log
           if-no-files-found: ignore
 
       - name: Wait for solver auto-shutdown

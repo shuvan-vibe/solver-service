@@ -22,7 +22,7 @@ import re
 import secrets
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import unquote, urlparse
 
@@ -553,6 +553,7 @@ def _solve_with_lock(sitekey: str, pageurl: str) -> dict:
             "elapsed_s": round(time.time() - started, 2),
         }
     finally:
+        last_solve_at = time.time()
         solve_lock.release()
 
 
@@ -566,44 +567,39 @@ def _warmup_browser(pageurl: str) -> None:
 
 
 async def _solve_common(sitekey: str, pageurl: str, label: str):
-    if config.NETWORK_MODE == "xray":
-        ok = await xray_manager.ensure_running()
-        if not ok:
-            return JSONResponse(
-                status_code=503,
-                content={"success": False, "error": "Xray tunnel unavailable"},
-            )
+    status_code, content = await _run_solve_job(sitekey, pageurl, label)
+    return JSONResponse(status_code=status_code, content=content)
 
-    try:
-        result = await run_in_threadpool(_solve_with_lock, sitekey, pageurl)
-    except SolveBusy:
-        return JSONResponse(
-            status_code=429,
-            content={"success": False, "error": "Solver busy, try again later"},
+
+# ---------------------------------------------------------------------------
+# MongoDB shared client + Heartbeat + Direct DB RPC Queue
+# ---------------------------------------------------------------------------
+_mongo_client = None
+
+
+def _get_mongo_db():
+    global _mongo_client
+    if not config.MONGO_URI:
+        return None
+    if _mongo_client is None:
+        from pymongo import MongoClient
+
+        _mongo_client = MongoClient(
+            config.MONGO_URI,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=10000,
         )
-
-    logger.info(
-        "%s solve finished: success=%s elapsed=%ss",
-        label,
-        result.get("success"),
-        result.get("elapsed_s"),
-    )
-    return JSONResponse(
-        status_code=200 if result.get("success") else 503,
-        content=result,
-    )
+    return _mongo_client[config.MONGO_DB]
 
 
-# ---------------------------------------------------------------------------
-# Background tasks
-# ---------------------------------------------------------------------------
 def _write_heartbeat():
-    from pymongo import MongoClient
-
-    client = MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=5000)
-    db = client[config.MONGO_DB]
+    db = _get_mongo_db()
+    if db is None:
+        return
     doc = {
         "healthy": True,
+        "db_queue": True,
         "version": config.VERSION,
         "network_mode": config.NETWORK_MODE,
         "xray_running": xray_manager.is_running(),
@@ -612,16 +608,17 @@ def _write_heartbeat():
     }
     if config.SOLVER_PUBLIC_URL:
         doc["url"] = config.SOLVER_PUBLIC_URL
+    else:
+        doc["url"] = ""
     db[config.SOLVER_STATUS_COLLECTION].update_one(
         {"_id": "active"}, {"$set": doc}, upsert=True
     )
 
 
 def _mark_offline():
-    from pymongo import MongoClient
-
-    client = MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=5000)
-    db = client[config.MONGO_DB]
+    db = _get_mongo_db()
+    if db is None:
+        return
     db[config.SOLVER_STATUS_COLLECTION].update_one(
         {"_id": "active"},
         {
@@ -636,17 +633,122 @@ def _mark_offline():
 async def heartbeat_loop():
     if not config.MONGO_URI:
         return
-    if not config.SOLVER_PUBLIC_URL:
-        logger.warning(
-            "MONGO_URI is set but SOLVER_PUBLIC_URL is missing - heartbeat disabled"
-        )
-        return
     while True:
         try:
             await asyncio.to_thread(_write_heartbeat)
         except Exception as exc:
             logger.warning("Heartbeat failed: %s", exc)
         await asyncio.sleep(config.HEARTBEAT_INTERVAL)
+
+
+def _init_solver_requests_index():
+    db = _get_mongo_db()
+    if db is None:
+        return
+    col = db[config.SOLVER_REQUESTS_COLLECTION]
+    try:
+        col.create_index([("status", 1), ("created_at", 1)])
+        col.create_index("created_at", expireAfterSeconds=1800)
+    except Exception as exc:
+        logger.debug("Index setup skipped: %s", exc)
+
+
+def _claim_next_solver_request():
+    db = _get_mongo_db()
+    if db is None:
+        return None
+    from pymongo import ReturnDocument
+
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(minutes=10)
+    col = db[config.SOLVER_REQUESTS_COLLECTION]
+    # Mark expired pending items failed cleanly before claiming
+    try:
+        col.update_many(
+            {"status": "pending", "created_at": {"$lt": cutoff}},
+            {"$set": {"status": "failed", "error": "Request expired before pickup", "completed_at": now_utc}},
+        )
+    except Exception:
+        pass
+    return col.find_one_and_update(
+        {"status": "pending", "created_at": {"$gte": cutoff}},
+        {"$set": {"status": "processing", "started_at": now_utc}},
+        sort=[("created_at", 1)],
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+def _complete_solver_request(req_id, update_fields: dict):
+    db = _get_mongo_db()
+    if db is None:
+        return
+    payload = dict(update_fields)
+    payload["completed_at"] = datetime.now(timezone.utc)
+    db[config.SOLVER_REQUESTS_COLLECTION].update_one(
+        {"_id": req_id},
+        {"$set": payload},
+    )
+
+
+async def _run_solve_job(sitekey: str, pageurl: str, label: str) -> tuple[int, dict]:
+    if config.NETWORK_MODE == "xray":
+        ok = await xray_manager.ensure_running()
+        if not ok:
+            return 503, {"success": False, "error": "Xray tunnel unavailable"}
+
+    try:
+        result = await run_in_threadpool(_solve_with_lock, sitekey, pageurl)
+    except SolveBusy:
+        return 429, {"success": False, "error": "Solver busy, try again later"}
+
+    logger.info(
+        "%s solve finished: success=%s elapsed=%ss",
+        label,
+        result.get("success"),
+        result.get("elapsed_s"),
+    )
+    return (200 if result.get("success") else 503), result
+
+
+async def db_queue_worker():
+    """Poll MongoDB solver_requests queue so bots communicate without any public tunnel."""
+    if not config.MONGO_URI:
+        return
+    await asyncio.to_thread(_init_solver_requests_index)
+    # Publish healthy status immediately on startup so waiting callers don't wait 60s
+    try:
+        await asyncio.to_thread(_write_heartbeat)
+        logger.info("MongoDB solver_requests RPC queue worker started & status published.")
+    except Exception as exc:
+        logger.warning("Initial heartbeat write failed: %s", exc)
+
+    while not is_shutting_down:
+        try:
+            req = await asyncio.to_thread(_claim_next_solver_request)
+            if not req:
+                await asyncio.sleep(0.5)
+                continue
+
+            req_id = req["_id"]
+            action = str(req.get("action") or "solve").strip()
+            logger.info("Picked up DB RPC job %s (action=%s)", req_id, action)
+
+            if action == "loginProxy":
+                user = req.get("username") or config.SP_USERNAME_PROXY
+                pwd = req.get("password") or config.SP_PASSWORD_PROXY
+                status_code, body = await _execute_login_proxy(user, pwd)
+            else:
+                sitekey = req.get("sitekey") or config.SOCPUBLIC_SITEKEY
+                pageurl = req.get("pageurl") or config.SOCPUBLIC_PAGEURL
+                status_code, body = await _run_solve_job(sitekey, pageurl, f"db:{action}")
+
+            ok = bool(body.get("success")) and status_code == 200
+            final_doc = dict(body)
+            final_doc["status"] = "done" if ok else "failed"
+            await asyncio.to_thread(_complete_solver_request, req_id, final_doc)
+        except Exception as exc:
+            logger.error("DB queue worker error: %s", exc)
+            await asyncio.sleep(1.0)
 
 
 async def browser_idle_monitor():
@@ -847,78 +949,44 @@ async def _submit_socpublic_login(username: str, password: str, token: str) -> d
         return {"success": True, "cookie": cookie_str}
 
 
-@app.api_route("/loginProxy", methods=["GET", "POST"])
-async def login_proxy(request: Request, _=Depends(check_api_key)):
-    """Solve Turnstile and log into Socpublic via proxy, saving cookie to DB."""
-    user = request.query_params.get("username")
-    pwd = request.query_params.get("password")
-    if request.method == "POST":
-        try:
-            body_json = await request.json()
-            if isinstance(body_json, dict):
-                user = body_json.get("username") or user
-                pwd = body_json.get("password") or pwd
-        except Exception:
-            pass
-
-    if not user:
-        user = config.SP_USERNAME_PROXY
-    if not pwd:
-        pwd = config.SP_PASSWORD_PROXY
-
+async def _execute_login_proxy(user: str, pwd: str) -> tuple[int, dict]:
     if not user or not pwd:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing proxy username or password (pass via query/body or set SP_USERNAME_PROXY/SP_PASSWORD_PROXY)",
-        )
+        return 400, {
+            "success": False,
+            "error": "Missing proxy username or password (pass via query/body or set SP_USERNAME_PROXY/SP_PASSWORD_PROXY)",
+        }
 
     if config.NETWORK_MODE == "xray":
         ok = await xray_manager.ensure_running()
         if not ok:
-            return JSONResponse(
-                status_code=503,
-                content={"success": False, "error": "Xray tunnel unavailable"},
-            )
+            return 503, {"success": False, "error": "Xray tunnel unavailable"}
 
-    # 1. Obtain Turnstile token using seleniumbase UC browser
     try:
         solve_result = await run_in_threadpool(
             _solve_with_lock, config.SOCPUBLIC_SITEKEY, config.SOCPUBLIC_PAGEURL
         )
     except SolveBusy:
-        return JSONResponse(
-            status_code=429,
-            content={"success": False, "error": "Solver busy, try again later"},
-        )
+        return 429, {"success": False, "error": "Solver busy, try again later"}
 
     if not solve_result.get("success") or not solve_result.get("token"):
-        return JSONResponse(
-            status_code=503,
-            content={
-                "success": False,
-                "error": "Failed to obtain Turnstile token",
-                "solve_result": solve_result,
-            },
-        )
+        return 503, {
+            "success": False,
+            "error": "Failed to obtain Turnstile token",
+            "solve_result": solve_result,
+        }
 
     token = solve_result["token"]
     logger.info("Turnstile token acquired. Submitting proxy login...")
 
-    # 2. Submit login POST via proxy
     login_result = await _submit_socpublic_login(user, pwd, token)
     if not login_result.get("success"):
-        return JSONResponse(status_code=401, content=login_result)
+        return 401, login_result
 
     cookie_str = login_result["cookie"]
-
-    # 3. Save to MongoDB
     saved_to_db = False
     if config.MONGO_URI:
         try:
-            from pymongo import MongoClient
-
-            client = MongoClient(config.MONGO_URI, serverSelectionTimeoutMS=5000)
-            db = client[config.MONGO_DB]
+            db = _get_mongo_db()
             now_utc = datetime.now(timezone.utc)
             db["session_cookies"].update_one(
                 {"_id": "proxy"},
@@ -942,12 +1010,37 @@ async def login_proxy(request: Request, _=Depends(check_api_key)):
         except Exception as db_exc:
             logger.warning("Failed to save proxy cookie to MongoDB: %s", db_exc)
 
-    return {
+    return 200, {
         "success": True,
         "cookie": cookie_str,
         "saved_to_db": saved_to_db,
         "solve_elapsed_s": solve_result.get("elapsed_s"),
     }
+
+
+@app.api_route("/loginProxy", methods=["GET", "POST"])
+async def login_proxy(request: Request, _=Depends(check_api_key)):
+    """Solve Turnstile and log into Socpublic via proxy, saving cookie to DB."""
+    user = request.query_params.get("username")
+    pwd = request.query_params.get("password")
+    if request.method == "POST":
+        try:
+            body_json = await request.json()
+            if isinstance(body_json, dict):
+                user = body_json.get("username") or user
+                pwd = body_json.get("password") or pwd
+        except Exception:
+            pass
+
+    if not user:
+        user = config.SP_USERNAME_PROXY
+    if not pwd:
+        pwd = config.SP_PASSWORD_PROXY
+
+    status_code, body = await _execute_login_proxy(user, pwd)
+    if status_code == 400:
+        raise HTTPException(status_code=400, detail=body.get("error"))
+    return JSONResponse(status_code=status_code, content=body)
 
 
 async def _trigger_clean_exit(reason: str = "idle"):
@@ -1034,6 +1127,7 @@ async def _startup():
     asyncio.create_task(xray_manager.idle_monitor(lambda: solve_lock.locked()))
     asyncio.create_task(browser_idle_monitor())
     asyncio.create_task(heartbeat_loop())
+    asyncio.create_task(db_queue_worker())
     asyncio.create_task(auto_shutdown_loop())
 
 
