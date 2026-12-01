@@ -897,12 +897,14 @@ async def _submit_socpublic_login(username: str, password: str, token: str) -> d
             re.DOTALL | re.IGNORECASE,
         )
         if m:
-            try:
-                parsed = json.loads(html_lib.unescape(m.group(1).strip()))
-                if isinstance(parsed, dict) and ("props" in parsed or "component" in parsed):
-                    return parsed
-            except Exception:
-                pass
+            raw_script = m.group(1).strip()
+            for candidate in (raw_script, html_lib.unescape(raw_script)):
+                try:
+                    parsed = json.loads(candidate)
+                    if isinstance(parsed, dict) and ("props" in parsed or "component" in parsed):
+                        return parsed
+                except Exception:
+                    pass
         return None
 
     logger.info(
