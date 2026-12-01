@@ -15,6 +15,8 @@ GET /warmup                - pre-start Xray + browser (API key)
 """
 
 import asyncio
+import html as html_lib
+import json
 import logging
 import os
 import platform
@@ -29,6 +31,7 @@ from urllib.parse import unquote, urlparse
 import aiohttp
 import config
 import xray_manager
+import yarl
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
@@ -297,7 +300,8 @@ def _page_has_widget(sb) -> bool:
             sb.execute_script(
                 """(function(){
                     return !!document.querySelector('.cf-turnstile')
-                        || !!document.querySelector('input[name="cf-turnstile-response"]');
+                        || !!document.querySelector('input[name="cf-turnstile-response"]')
+                        || !!document.querySelector('iframe[src*="challenges.cloudflare.com"]');
                 })()"""
             )
         )
@@ -856,7 +860,8 @@ async def warmup(pageurl: Optional[str] = None, _=Depends(check_api_key)):
 
 async def _submit_socpublic_login(username: str, password: str, token: str) -> dict:
     """Submit credentials and Turnstile token to Socpublic via active proxy/tunnel."""
-    login_url = "https://socpublic.com/auth_login.html?act=enter"
+    login_url = "https://socpublic.com/auth/login"
+    sp_url = yarl.URL("https://socpublic.com")
 
     proxy_url = None
     if config.NETWORK_MODE == "xray":
@@ -866,19 +871,39 @@ async def _submit_socpublic_login(username: str, password: str, token: str) -> d
         if parsed:
             proxy_url = f"http://{parsed}"
 
-    headers = {
+    base_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
-        "Referer": "https://socpublic.com/auth_login.html?captcha_type=Turnstile",
-        "Origin": "https://socpublic.com",
     }
-    data = {
+    payload = {
         "name": username,
         "password": password,
-        "captcha_type": "Turnstile",
-        "cf-turnstile-response": token,
+        "captcha": token,
     }
+
+    def _extract_inertia(body: str) -> Optional[dict]:
+        stripped = (body or "").lstrip()
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict) and ("props" in parsed or "component" in parsed):
+                    return parsed
+            except Exception:
+                pass
+        m = re.search(
+            r'<script[^>]*data-page=["\']app["\'][^>]*>(.*?)</script>',
+            body or "",
+            re.DOTALL | re.IGNORECASE,
+        )
+        if m:
+            try:
+                parsed = json.loads(html_lib.unescape(m.group(1).strip()))
+                if isinstance(parsed, dict) and ("props" in parsed or "component" in parsed):
+                    return parsed
+            except Exception:
+                pass
+        return None
 
     logger.info(
         "Submitting Socpublic login (user=%s) via proxy %s...",
@@ -886,11 +911,41 @@ async def _submit_socpublic_login(username: str, password: str, token: str) -> d
         proxy_url or "direct",
     )
     async with aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar()) as session:
+        inertia_version = ""
+        try:
+            async with session.get(
+                login_url,
+                headers=base_headers,
+                proxy=proxy_url,
+                timeout=aiohttp.ClientTimeout(total=25),
+            ) as init_resp:
+                init_body = await init_resp.text(errors="ignore")
+                init_page = _extract_inertia(init_body)
+                if init_page and init_page.get("version"):
+                    inertia_version = str(init_page["version"])
+        except Exception as exc:
+            logger.error("GET /auth/login failed: %s", exc)
+            return {"success": False, "error": f"Login init GET failed: {exc}"}
+
+        xsrf_morsel = session.cookie_jar.filter_cookies(sp_url).get("XSRF-TOKEN")
+        post_headers = dict(base_headers)
+        post_headers.update({
+            "X-Inertia": "true",
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json",
+            "Referer": login_url,
+            "Origin": "https://socpublic.com",
+        })
+        if inertia_version:
+            post_headers["X-Inertia-Version"] = inertia_version
+        if xsrf_morsel and xsrf_morsel.value:
+            post_headers["X-XSRF-TOKEN"] = unquote(xsrf_morsel.value)
+
         try:
             async with session.post(
                 login_url,
-                data=data,
-                headers=headers,
+                json=payload,
+                headers=post_headers,
                 proxy=proxy_url,
                 timeout=aiohttp.ClientTimeout(total=35),
             ) as resp:
@@ -898,54 +953,53 @@ async def _submit_socpublic_login(username: str, password: str, token: str) -> d
                 resp_url = str(resp.url)
                 resp_text = await resp.text(errors="ignore")
         except Exception as exc:
-            logger.error("POST to login failed: %s", exc)
+            logger.error("POST /auth/login failed: %s", exc)
             return {"success": False, "error": f"Login POST failed: {exc}"}
 
         logger.info("Login response: status=%s, url=%s", resp_status, resp_url)
-        if "login.html" in resp_url or "auth" in resp_url or "captcha" in resp_text.lower():
-            alerts = re.findall(r'<div class="alert[^"]*">(.*?)</div>', resp_text, re.DOTALL)
-            err_msg = alerts[0].strip() if alerts else "Redirected to auth/login"
-            err_msg = re.sub(r"<[^>]+>", "", err_msg).strip()
+        resp_page = _extract_inertia(resp_text)
+        resp_errors = ((resp_page or {}).get("props") or {}).get("errors") or {}
+        if resp_errors or "/auth/" in resp_url:
+            err_msg = (
+                "; ".join(f"{k}: {v}" for k, v in resp_errors.items() if v)
+                if resp_errors
+                else f"Redirected to {resp_url}"
+            )
             logger.error("Login rejected by Socpublic: %s", err_msg)
             return {"success": False, "error": f"Socpublic login rejected: {err_msg}"}
 
-        cookie_parts = []
-        for c in session.cookie_jar:
-            cookie_parts.append(f"{c.key}={c.value}")
-
+        cookie_parts = [f"{c.key}={c.value}" for c in session.cookie_jar]
         if not cookie_parts:
             logger.error("No cookies received in response")
             return {"success": False, "error": "No cookies captured from login"}
 
-        # Verify on /account/task.html
-        verify_headers = dict(headers)
+        # Verify on /account/tasks
+        verify_headers = dict(base_headers)
+        verify_headers.update({
+            "X-Inertia": "true",
+            "X-Requested-With": "XMLHttpRequest",
+        })
+        if inertia_version:
+            verify_headers["X-Inertia-Version"] = inertia_version
         try:
             async with session.get(
-                "https://socpublic.com/account/task.html",
+                "https://socpublic.com/account/tasks?list=feed&per=20",
                 headers=verify_headers,
                 proxy=proxy_url,
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as v_resp:
                 v_url = str(v_resp.url)
-                if "login.html" in v_url or "auth" in v_url:
-                    return {"success": False, "error": "Verification failed: redirected to login"}
+                if v_resp.status in (401, 403, 419) or "/auth/" in v_url:
+                    return {"success": False, "error": f"Verification failed (status={v_resp.status}, url={v_url})"}
         except Exception as exc:
             logger.warning("Cookie verification error: %s (continuing)", exc)
 
-        # Set pagination to 100
-        try:
-            async with session.get(
-                "https://socpublic.com/account/task.html?page_limit=100&page=1",
-                headers=verify_headers,
-                proxy=proxy_url,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as limit_resp:
-                if limit_resp.status == 200:
-                    logger.info("Pagination limit set to 100.")
-        except Exception:
-            pass
-
-        cookie_str = "; ".join(cookie_parts)
+        jar_cookies = session.cookie_jar.filter_cookies(sp_url)
+        cookie_str = (
+            "; ".join(f"{k}={m.value}" for k, m in jar_cookies.items())
+            if jar_cookies
+            else "; ".join(cookie_parts)
+        )
         return {"success": True, "cookie": cookie_str}
 
 

@@ -31,7 +31,7 @@ DEFAULT_PAGEURL = os.getenv("DEFAULT_PAGEURL", "https://tma.foxigrow.com")
 SOCPUBLIC_SITEKEY = os.getenv("SOCPUBLIC_SITEKEY", "0x4AAAAAAAufaStIBeFnOKze")
 SOCPUBLIC_PAGEURL = os.getenv(
     "SOCPUBLIC_PAGEURL",
-    "https://socpublic.com/auth_login.html?captcha_type=Turnstile",
+    "https://socpublic.com/auth/login",
 )
 
 # --- NETWORK ---
