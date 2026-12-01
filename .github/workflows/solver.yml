@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   run-solver:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
     env:
       PY_COLORS: "1"
@@ -53,10 +53,10 @@ jobs:
 
       - name: Install Linux dependencies
         run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          sudo apt-get update -o Acquire::Retries=5
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
             tzdata locales xvfb python3-tk python3-dev python3-xlib scrot \
-            fonts-liberation fonts-noto fonts-noto-color-emoji
+            fonts-liberation fonts-noto-core
           sudo locale-gen en_US.UTF-8
           sudo update-locale LANG=en_US.UTF-8
 
