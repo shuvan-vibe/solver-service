@@ -101,7 +101,7 @@ def main():
 
     # 3. Test /getSocpublicToken
     print("\n[3/3] Requesting Real Turnstile Token (GET /getSocpublicToken)...")
-    print("      ⏳ Solving Turnstile via SeleniumBase UC + Xray VPN (may take 15-45s)...")
+    print("      ⏳ Solving Turnstile via SeleniumBase UC (may take 15-45s)...")
     start = time.time()
     code, resp = fetch_json(f"{url}/getSocpublicToken", headers=headers, timeout=240)
     elapsed = round(time.time() - start, 2)

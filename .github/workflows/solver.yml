@@ -22,7 +22,6 @@ jobs:
       PY_COLORS: "1"
       LANG: en_US.UTF-8
       LC_ALL: en_US.UTF-8
-      XRAY_VERSION: "1.8.7"
       SOLVER_NETWORK_MODE: "direct"
 
     steps:
@@ -33,14 +32,10 @@ jobs:
         env:
           SOLVER_API_KEY: ${{ secrets.SOLVER_API_KEY }}
           SOLVER_NETWORK_MODE: ${{ secrets.SOLVER_NETWORK_MODE || 'direct' }}
-          XRAY_VLESS_CONFIG: ${{ secrets.XRAY_VLESS_CONFIG }}
           MONGO_URI: ${{ secrets.MONGO_URI }}
         run: |
           missing=0
           [ -n "$SOLVER_API_KEY" ] || { echo "::error::Missing SOLVER_API_KEY secret"; missing=1; }
-          if [ "$SOLVER_NETWORK_MODE" = "xray" ]; then
-            [ -n "$XRAY_VLESS_CONFIG" ] || { echo "::error::Missing XRAY_VLESS_CONFIG secret"; missing=1; }
-          fi
           if [ -z "$MONGO_URI" ]; then
             echo "::warning::MONGO_URI is not set - the tunnel URL will not be published to MongoDB"
           fi
@@ -71,22 +66,6 @@ jobs:
           sudo locale-gen en_US.UTF-8
           sudo update-locale LANG=en_US.UTF-8
 
-      - name: Cache Xray binary
-        id: cache-xray
-        uses: actions/cache@v4
-        with:
-          path: vendor/xray
-          key: xray-${{ env.XRAY_VERSION }}-${{ runner.os }}
-
-      - name: Download Xray
-        if: steps.cache-xray.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p vendor/xray
-          curl -L "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip" -o /tmp/xray.zip
-          unzip -o /tmp/xray.zip xray -d vendor/xray
-          chmod +x vendor/xray/xray
-          rm -f /tmp/xray.zip
-
       - name: Install Python requirements
         run: |
           python -m pip install --upgrade pip wheel setuptools
@@ -96,13 +75,10 @@ jobs:
         env:
           SOLVER_API_KEY: ${{ secrets.SOLVER_API_KEY }}
           SOLVER_NETWORK_MODE: ${{ secrets.SOLVER_NETWORK_MODE || 'direct' }}
-          XRAY_VLESS_CONFIG: ${{ secrets.XRAY_VLESS_CONFIG }}
           MONGO_URI: ${{ secrets.MONGO_URI }}
           PROXY_URL: ${{ secrets.PROXY_URL }}
           SP_USERNAME_PROXY: ${{ secrets.SP_USERNAME_PROXY }}
           SP_PASSWORD_PROXY: ${{ secrets.SP_PASSWORD_PROXY }}
-          XRAY_BINARY: ${{ github.workspace }}/vendor/xray/xray
-          XRAY_DIR: ${{ github.workspace }}/vendor/xray
         run: |
           set -u
           nohup python main.py > solver.log 2>&1 &

@@ -1,17 +1,15 @@
 """Self-hosted Turnstile solver microservice.
 
-FastAPI + SeleniumBase UC browser.  The Xray/VLESS tunnel is started on demand
-and stopped again when idle, so the service can sit behind a Cloudflare tunnel
-without burning CPU/RAM between logins.
+FastAPI + SeleniumBase UC browser (direct IP by default, or optional HTTP proxy).
 
 Endpoints
 ---------
-GET /                      - liveness (public)
-GET /health                - detailed status (API key)
-GET /getToken              - legacy foxigrow token (API key)
-GET /getSocpublicToken     - Socpublic login token (API key)
+GET /                        - liveness (public)
+GET /health                  - detailed status (API key)
+GET /getToken                - legacy foxigrow token (API key)
+GET /getSocpublicToken       - Socpublic login token (API key)
 GET /solve?sitekey=&pageurl= - generic token (API key)
-GET /warmup                - pre-start Xray + browser (API key)
+GET /warmup                  - pre-start browser (API key)
 """
 
 import asyncio
@@ -32,7 +30,6 @@ from urllib.parse import unquote, urlparse
 
 import aiohttp
 import config
-import xray_manager
 import yarl
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -133,10 +130,6 @@ def parse_proxy(raw_proxy: str) -> Optional[str]:
 
 
 def _get_proxy_str() -> Optional[str]:
-    if config.NETWORK_MODE == "xray":
-        if not xray_manager.is_proxy_available():
-            raise RuntimeError("Xray proxy is not available")
-        return xray_manager.get_browser_proxy()
     if config.NETWORK_MODE == "proxy":
         return parse_proxy(config.PROXY_URL)
     return None
@@ -680,7 +673,6 @@ def _write_heartbeat():
         "db_queue": True,
         "version": config.VERSION,
         "network_mode": config.NETWORK_MODE,
-        "xray_running": xray_manager.is_running(),
         "browser_alive": browser_alive(),
         "updated_at": datetime.now(timezone.utc),
     }
@@ -772,11 +764,6 @@ async def _run_solve_job(sitekey: str, pageurl: str, label: str) -> tuple[int, d
     global active_jobs
     active_jobs += 1
     try:
-        if config.NETWORK_MODE == "xray":
-            ok = await xray_manager.ensure_running()
-            if not ok:
-                return 503, {"success": False, "error": "Xray tunnel unavailable"}
-
         try:
             result = await run_in_threadpool(_solve_with_lock, sitekey, pageurl)
         except SolveBusy:
@@ -884,7 +871,6 @@ async def health(_=Depends(check_api_key)):
         "status": "ok",
         "version": config.VERSION,
         "network_mode": config.NETWORK_MODE,
-        "xray": xray_manager.status(),
         "browser_alive": browser_alive(),
         "solve_count": browser_solve_count,
         "total_solves": total_solves,
@@ -927,14 +913,6 @@ async def warmup(pageurl: Optional[str] = None, _=Depends(check_api_key)):
     target = _validate_public_http_url(pageurl) if pageurl else config.SOCPUBLIC_PAGEURL
     active_jobs += 1
     try:
-        if config.NETWORK_MODE == "xray":
-            ok = await xray_manager.ensure_running()
-            if not ok:
-                return JSONResponse(
-                    status_code=503,
-                    content={"success": False, "error": "Xray tunnel unavailable"},
-                )
-
         await run_in_threadpool(_warmup_browser, target)
         return {"success": True, "browser_alive": browser_alive()}
     except SolveBusy:
@@ -956,9 +934,7 @@ async def _submit_socpublic_login(username: str, password: str, token: str) -> d
     sp_url = yarl.URL("https://socpublic.com")
 
     proxy_url = None
-    if config.NETWORK_MODE == "xray":
-        proxy_url = f"http://127.0.0.1:{config.XRAY_HTTP_PORT}"
-    elif config.NETWORK_MODE == "proxy" and config.PROXY_URL:
+    if config.NETWORK_MODE == "proxy" and config.PROXY_URL:
         parsed = parse_proxy(config.PROXY_URL)
         if parsed:
             proxy_url = f"http://{parsed}"
@@ -1123,11 +1099,6 @@ async def _execute_login_proxy(user: str, pwd: str) -> tuple[int, dict]:
     active_jobs += 1
     try:
         last_solve_at = time.time()
-        if config.NETWORK_MODE == "xray":
-            ok = await xray_manager.ensure_running()
-            if not ok:
-                return 503, {"success": False, "error": "Xray tunnel unavailable"}
-
         try:
             solve_result = await run_in_threadpool(
                 _solve_with_lock, config.SOCPUBLIC_SITEKEY, config.SOCPUBLIC_PAGEURL
@@ -1228,7 +1199,6 @@ async def _trigger_clean_exit(reason: str = "idle"):
         await run_in_threadpool(close_browser)
     except Exception:
         pass
-    xray_manager.stop_xray()
     logger.info("Auto-shutdown complete. Exiting runner process cleanly.")
     os._exit(0)
 
@@ -1288,10 +1258,7 @@ async def lifespan(_app: FastAPI):
         logger.warning(
             "SOLVER_API_KEY is not set - remote requests rejected with 503 (local loopback allowed)"
         )
-    if config.NETWORK_MODE == "xray":
-        logger.info("Xray is on-demand and will start with the first solve request")
     bg_coros = [
-        xray_manager.idle_monitor(lambda: active_jobs > 0 or solve_lock.locked()),
         browser_idle_monitor(),
         heartbeat_loop(),
         db_queue_worker(),
@@ -1311,7 +1278,6 @@ async def lifespan(_app: FastAPI):
             await run_in_threadpool(close_browser)
         except Exception:
             pass
-        xray_manager.stop_xray()
         if config.MONGO_URI:
             try:
                 await asyncio.to_thread(_mark_offline)

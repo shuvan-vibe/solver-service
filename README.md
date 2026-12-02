@@ -1,10 +1,10 @@
 # Solver-Service
 
-Self-hosted Cloudflare Turnstile solver and Socpublic proxy login service. Runs SeleniumBase UC (`uc=True`) through the same Xray/VLESS VPN as the scanners and serves both HTTP endpoints and a MongoDB RPC worker (`solver_requests`) on demand.
+Self-hosted Cloudflare Turnstile solver and Socpublic proxy login service. Runs SeleniumBase UC (`uc=True`) using direct IP (default) or an optional HTTP proxy (`PROXY_URL`), and serves both HTTP endpoints and a MongoDB RPC worker (`solver_requests`) on demand.
 
 ## Architecture & Lifecycle
 
-- **On-Demand Processes**: Xray starts on the first solve/login request and stops after `XRAY_IDLE_TIMEOUT` seconds idle (synchronized by `_lock`); the browser restarts after `BROWSER_MAX_SOLVES` solves or stops after `BROWSER_IDLE_TIMEOUT` seconds idle.
+- **On-Demand Browser Lifecycle**: Starts Chromium UC on the first solve/login request, restarts after `BROWSER_MAX_SOLVES` solves or `BROWSER_MAX_FAILURES` consecutive failures, and closes after `BROWSER_IDLE_TIMEOUT` seconds idle (and shuts down cleanly after `AUTO_SHUTDOWN_IDLE_TIMEOUT`).
 - **Targeted Turnstile Clicking**: Wraps only `#__cf_turnstile_solver` (without hijacking `.cf-turnstile`) and targets `#__cf_turnstile_solver iframe` when clicking Turnstile widgets.
 - **Dual Transport**: Supports direct HTTP API calls (local, Docker, or Cloudflare Quick Tunnel) **and** serverless MongoDB RPC (`solver_status._id='active'` with `db_queue: true` + `solver_requests` claimed atomically).
 - **Security Hardening**:
@@ -17,13 +17,13 @@ Self-hosted Cloudflare Turnstile solver and Socpublic proxy login service. Runs 
 | Method & Path | Auth | Purpose |
 |---|---|---|
 | `GET /` | Public | Basic liveness probe (`status`, `browser_alive`, `total_solves`) |
-| `GET /health` | `X-API-Key` | Xray/browser status, active jobs, idle timers |
+| `GET /health` | `X-API-Key` | Browser status, active jobs, idle timers |
 | `GET /getSocpublicToken` | `X-API-Key` | Acquire Turnstile token for `socpublic.com/auth/login` |
 | `GET /getToken` | `X-API-Key` | Legacy target token solve |
 | `GET /solve?sitekey=&pageurl=` | `X-API-Key` | Generic Turnstile token solve (SSRF & sitekey validated) |
-| `GET /warmup` | `X-API-Key` | Pre-start Xray + Chromium UC browser |
-| `POST /loginProxy` | `X-API-Key` | Solve Turnstile, log into Socpublic via proxy, strictly verify `/account/tasks` Inertia payload (no 409/CF/auth redirects), save valid cookie to `session_cookies._id='proxy'`, and reset `bot_data._id='settings'` `reboot_count_proxy` |
-| `POST /shutdown` | `X-API-Key` | Gracefully close browser, stop Xray, mark solver offline, and exit |
+| `GET /warmup` | `X-API-Key` | Pre-start Chromium UC browser |
+| `POST /loginProxy` | `X-API-Key` | Solve Turnstile, log into Socpublic (direct or via `PROXY_URL`), strictly verify `/account/tasks` Inertia payload (no 409/CF/auth redirects), save valid cookie to `session_cookies._id='proxy'`, and reset `bot_data._id='settings'` `reboot_count_proxy` |
+| `POST /shutdown` | `X-API-Key` | Gracefully close browser, mark solver offline, and exit |
 
 ## Local & Docker Setup
 
@@ -37,29 +37,27 @@ copy .env.example .env
 ```
 
 ```bash
-python test_xray.py      # Test Xray tunnel connectivity
 python local_test.py     # Test standalone Turnstile solve
 python main.py           # Start FastAPI + MongoDB RPC worker
 python test_api.py --url http://127.0.0.1:8080 --key <your-key> --solve
 ```
 
-> On Linux / Docker, the image (`python:3.13-bookworm`) installs `xvfb`, system deps, `python-xlib`, `pymongo[srv]`, pre-downloads `sbase get chromium`, `chromedriver`, and `uc_driver`, and bundles Xray (`TARGETARCH` aware).
+> On Linux / Docker, the image (`python:3.13-bookworm`) installs `xvfb`, system deps, `python-xlib`, `pymongo[srv]`, and pre-downloads `sbase get chromium`, `chromedriver`, and `uc_driver`.
 
 ## Key Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `SOLVER_API_KEY` / `SOLVER_SERVICE_API_KEY` | empty | Shared API key (`X-API-Key` header; remote requests fail closed if unset) |
-| `SOLVER_NETWORK_MODE` | `auto` | `xray`, `proxy`, or `direct` |
-| `XRAY_VLESS_CONFIG` / `XRAY_SUBSCRIPTION_URL` | empty | VLESS tunnel config or subscription URL |
-| `PROXY_URL` | empty | Optional HTTP/SOCKS proxy fallback |
+| `SOLVER_NETWORK_MODE` | `direct` | `direct` or `proxy` |
+| `PROXY_URL` | empty | Optional HTTP/SOCKS proxy (used when `SOLVER_NETWORK_MODE=proxy`) |
 | `MONGO_URI` | empty | Enables `solver_status` heartbeat & `solver_requests` DB-RPC worker |
 | `SP_USERNAME_PROXY`, `SP_PASSWORD_PROXY` | empty | Socpublic proxy account credentials for `POST /loginProxy` |
-| `XRAY_IDLE_TIMEOUT`, `BROWSER_IDLE_TIMEOUT`, `BROWSER_MAX_SOLVES` | `600` / `900` / `250` | Resource lifecycle limits |
+| `BROWSER_IDLE_TIMEOUT`, `BROWSER_MAX_SOLVES` | `900` / `250` | Browser idle & restart lifecycle limits |
 | `SOLVER_MAX_RETRIES`, `SOLVER_MAX_WAIT`, `AUTO_SHUTDOWN_ENABLED` | `2` / `180` / env | Retry, lock wait (`s`), and auto-shutdown behavior |
 | `PORT` | `8080` | Uvicorn port |
 
 ## GitHub Actions Workflows
 
 - Repo workflow: `Solver-Service/.github/workflows/solver.yml` (and monorepo workflow `.github/workflows/solver-service.yml`), with `cancel-in-progress: false` so concurrent bot solve dispatches don't abort active runs, and diagnostics artifact upload placed after the solver wait step.
-- Configure GitHub secrets: `SOLVER_API_KEY`, `XRAY_VLESS_CONFIG`, `MONGO_URI` (plus optional `PROXY_URL`, `SP_USERNAME_PROXY`, `SP_PASSWORD_PROXY`).
+- Configure GitHub secrets: `SOLVER_API_KEY`, `MONGO_URI` (plus optional `PROXY_URL`, `SP_USERNAME_PROXY`, `SP_PASSWORD_PROXY`).

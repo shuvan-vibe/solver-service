@@ -48,19 +48,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Pre-download Chromium browser + UC drivers at build time.
 RUN sbase get chromium && sbase get chromedriver --path && sbase get uc_driver --path
 
-# Bundle Xray so cold starts do not need a download.
-ARG XRAY_VERSION=1.8.7
-ARG TARGETARCH=amd64
-RUN mkdir -p /app/vendor/xray \
-    && XRAY_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64-v8a" || echo "64") \
-    && curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-${XRAY_ARCH}.zip" -o /tmp/xray.zip \
-    && unzip -o /tmp/xray.zip xray -d /app/vendor/xray \
-    && chmod +x /app/vendor/xray/xray \
-    && rm -f /tmp/xray.zip
-
-ENV XRAY_DIR=/app/vendor/xray
-ENV XRAY_BINARY=/app/vendor/xray/xray
-
 COPY . .
 
 CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}"]

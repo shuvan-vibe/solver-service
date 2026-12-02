@@ -36,33 +36,10 @@ SOCPUBLIC_PAGEURL = os.getenv(
 
 # --- NETWORK ---
 PROXY_URL = (os.getenv("PROXY_URL") or os.getenv("PROXY_URI") or "").strip()
-XRAY_VLESS_CONFIG = os.getenv("XRAY_VLESS_CONFIG", "").strip()
-XRAY_SUBSCRIPTION_URL = os.getenv("XRAY_SUBSCRIPTION_URL", "").strip()
-XRAY_PREFERRED_SERVER = os.getenv("XRAY_PREFERRED_SERVER", "").strip()
 
 NETWORK_MODE = os.getenv("SOLVER_NETWORK_MODE", "direct").strip().lower()
-if not NETWORK_MODE:
+if not NETWORK_MODE or NETWORK_MODE == "xray":
     NETWORK_MODE = "direct"
-
-# --- XRAY ---
-XRAY_VERSION = os.getenv("XRAY_VERSION", "1.8.7")
-_DEFAULT_XRAY_DIR = (
-    os.path.join(os.environ.get("TEMP", "."), "xray")
-    if platform.system() == "Windows"
-    else "/tmp/xray"
-)
-XRAY_DIR = os.getenv("XRAY_DIR", _DEFAULT_XRAY_DIR)
-XRAY_BINARY = os.getenv(
-    "XRAY_BINARY",
-    os.path.join(XRAY_DIR, "xray.exe" if platform.system() == "Windows" else "xray"),
-)
-XRAY_CONFIG_PATH = os.path.join(XRAY_DIR, "config.json")
-XRAY_LOG_PATH = os.path.join(XRAY_DIR, "xray.log")
-XRAY_SOCKS_PORT = _int("XRAY_SOCKS_PORT", 10808)
-XRAY_HTTP_PORT = _int("XRAY_HTTP_PORT", 10809)
-XRAY_IDLE_TIMEOUT = _int("XRAY_IDLE_TIMEOUT", 600)
-XRAY_START_TIMEOUT = _int("XRAY_START_TIMEOUT", 25)
-XRAY_PROXY_SCHEME = os.getenv("XRAY_PROXY_SCHEME", "http").strip().lower()
 
 # --- BROWSER ---
 BROWSER_IDLE_TIMEOUT = _int("BROWSER_IDLE_TIMEOUT", 900)
