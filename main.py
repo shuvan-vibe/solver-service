@@ -16,6 +16,7 @@ GET /warmup                - pre-start Xray + browser (API key)
 
 import asyncio
 import html as html_lib
+import ipaddress
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ import re
 import secrets
 import threading
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import unquote, urlparse
@@ -46,25 +48,65 @@ app = FastAPI(title="Turnstile Solver API", version=config.VERSION)
 
 # One browser, one solve at a time.
 solve_lock = threading.Lock()
+_mongo_lock = threading.Lock()
+_BG_TASKS: set[asyncio.Task] = set()
 
 service_started_at = time.time()
 is_shutting_down = False
 global_sb_context = None
 global_sb = None
-solve_count = 0
+_browser_proxy_str: Optional[str] = None
+_browser_alive_cached = False
+browser_solve_count = 0
+total_solves = 0
+active_jobs = 0
 consecutive_failures = 0
 last_solve_at = 0.0
 last_solve_success = None
 
 
 # ---------------------------------------------------------------------------
-# Auth
+# Auth & Input Validation
 # ---------------------------------------------------------------------------
+def _validate_sitekey(sitekey: str) -> str:
+    sk = (sitekey or "").strip()
+    if not re.fullmatch(r"[0-9A-Za-z_-]{8,100}", sk):
+        raise HTTPException(status_code=400, detail="Invalid Turnstile sitekey")
+    return sk
+
+
+def _validate_public_http_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    if not url or len(url) > 2048:
+        raise HTTPException(status_code=400, detail="Invalid pageurl length")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="pageurl must be an http(s) URL")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith((".local", ".internal", ".localhost")):
+        raise HTTPException(status_code=400, detail="Restricted target host")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast:
+            raise HTTPException(status_code=400, detail="Restricted IP target")
+    except ValueError:
+        pass
+    return url
+
+
 async def check_api_key(request: Request):
     if not config.SOLVER_API_KEY:
-        return
+        client_host = request.client.host if request.client else ""
+        if client_host in ("127.0.0.1", "::1") and not (
+            os.getenv("GITHUB_ACTIONS") or os.getenv("RAILWAY_ENVIRONMENT") or os.getenv("RENDER")
+        ):
+            return
+        raise HTTPException(status_code=503, detail="Solver API key is not configured")
     provided = request.headers.get("X-API-Key", "")
-    if not secrets.compare_digest(provided, config.SOLVER_API_KEY):
+    if not secrets.compare_digest(
+        provided.encode("utf-8", errors="ignore"),
+        config.SOLVER_API_KEY.encode("utf-8"),
+    ):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
@@ -104,17 +146,24 @@ def _get_proxy_str() -> Optional[str]:
 # Browser lifecycle
 # ---------------------------------------------------------------------------
 def browser_alive() -> bool:
+    """Thread-safe browser liveness check (avoids touching WebDriver while solve_lock is held)."""
     if global_sb is None:
         return False
+    if not solve_lock.acquire(blocking=False):
+        return _browser_alive_cached
     try:
+        if global_sb is None:
+            return False
         _ = global_sb.driver.title
         return True
     except Exception:
         return False
+    finally:
+        solve_lock.release()
 
 
 def close_browser():
-    global global_sb_context, global_sb, solve_count, consecutive_failures
+    global global_sb_context, global_sb, browser_solve_count, consecutive_failures, _browser_proxy_str, _browser_alive_cached
     if global_sb_context is not None:
         try:
             global_sb_context.__exit__(None, None, None)
@@ -122,12 +171,14 @@ def close_browser():
             pass
     global_sb = None
     global_sb_context = None
-    solve_count = 0
+    _browser_proxy_str = None
+    _browser_alive_cached = False
+    browser_solve_count = 0
     consecutive_failures = 0
 
 
 def _launch_browser(proxy_str: Optional[str], pageurl: str):
-    global global_sb_context, global_sb, solve_count, consecutive_failures
+    global global_sb_context, global_sb, browser_solve_count, consecutive_failures, _browser_proxy_str, _browser_alive_cached
 
     from seleniumbase import SB
 
@@ -172,18 +223,21 @@ def _launch_browser(proxy_str: Optional[str], pageurl: str):
 
     global_sb_context = ctx
     global_sb = sb
-    solve_count = 0
+    _browser_proxy_str = proxy_str
+    _browser_alive_cached = True
+    browser_solve_count = 0
     consecutive_failures = 0
     return sb
 
 
 def _ensure_browser(proxy_str: Optional[str], pageurl: str):
-    global global_sb, solve_count, consecutive_failures
+    global global_sb, browser_solve_count, consecutive_failures, _browser_alive_cached
 
     alive = False
     if (
         global_sb is not None
-        and solve_count < config.BROWSER_MAX_SOLVES
+        and proxy_str == _browser_proxy_str
+        and browser_solve_count < config.BROWSER_MAX_SOLVES
         and consecutive_failures < config.BROWSER_MAX_FAILURES
     ):
         try:
@@ -194,24 +248,26 @@ def _ensure_browser(proxy_str: Optional[str], pageurl: str):
 
     if not alive:
         logger.info(
-            "Browser state (count=%s, failures=%s). Launching fresh browser.",
-            solve_count,
+            "Browser state (count=%s, failures=%s, proxy_match=%s). Launching fresh browser.",
+            browser_solve_count,
             consecutive_failures,
+            proxy_str == _browser_proxy_str,
         )
         close_browser()
         _launch_browser(proxy_str, pageurl)
     else:
-        logger.info("Reusing browser (count=%s). Refreshing page...", solve_count)
+        logger.info("Reusing browser (count=%s). Refreshing page...", browser_solve_count)
         global_sb.driver.set_page_load_timeout(45)
         global_sb.open(pageurl)
         time.sleep(2)
+        _browser_alive_cached = True
 
     return global_sb
 
 
 def stabilize_browser():
     """Reconnect CDP after uc_gui_click_captcha() disconnects it."""
-    global global_sb
+    global global_sb, _browser_alive_cached
     if global_sb is None:
         return
     try:
@@ -222,8 +278,10 @@ def stabilize_browser():
         global_sb.driver.get("about:blank")
         time.sleep(0.3)
         _ = global_sb.driver.title
+        _browser_alive_cached = True
         logger.info("Browser stabilized for reuse.")
     except Exception as exc:
+        _browser_alive_cached = False
         logger.warning("Could not stabilize browser: %s", exc)
 
 
@@ -237,15 +295,16 @@ def _finish_success(token: str) -> str:
 
 def _finish_failure():
     global consecutive_failures, last_solve_success
-    consecutive_failures = config.BROWSER_MAX_FAILURES
     last_solve_success = False
+    close_browser()
+    consecutive_failures = config.BROWSER_MAX_FAILURES
 
 
 # ---------------------------------------------------------------------------
 # Turnstile injection / solve
 # ---------------------------------------------------------------------------
 TOKEN_JS = """
-(function(){
+return (function(){
     // 1. Our injected widget's callback.
     if (window.__turnstileToken) return window.__turnstileToken;
     // 2. The page's own Cloudflare widget writes the token here.
@@ -261,11 +320,11 @@ TOKEN_JS = """
         } catch(e) {}
     }
     return null;
-})()
+})();
 """
 
 PAGE_STATE_JS = """
-(function(){
+return (function(){
     var inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
     var values = [];
     for (var i = 0; i < inputs.length; i++) values.push(!!inputs[i].value);
@@ -289,7 +348,7 @@ PAGE_STATE_JS = """
         responseInputsFilled: values,
         iframes: iframes
     };
-})()
+})();
 """
 
 
@@ -298,11 +357,11 @@ def _page_has_widget(sb) -> bool:
     try:
         return bool(
             sb.execute_script(
-                """(function(){
+                """return (function(){
                     return !!document.querySelector('.cf-turnstile')
                         || !!document.querySelector('input[name="cf-turnstile-response"]')
                         || !!document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                })()"""
+                })();"""
             )
         )
     except Exception:
@@ -330,6 +389,7 @@ def _capture_diagnostics(sb, tag: str = "timeout") -> None:
 
 
 def get_inject_js(sitekey: str) -> str:
+    safe_sitekey = json.dumps(sitekey)
     return f"""
 (function() {{
     var existing = document.getElementById('__cf_turnstile_solver');
@@ -342,7 +402,7 @@ def get_inject_js(sitekey: str) -> str:
 
     var container = document.createElement('div');
     container.id = '__cf_turnstile_solver';
-    container.className = 'cf-turnstile-wrapper cf-turnstile';
+    container.className = 'cf-turnstile-wrapper';
     container.style.cssText = 'position:fixed;top:50px;left:50px;z-index:2147483647;background:white;padding:10px;';
     document.body.appendChild(container);
 
@@ -350,7 +410,7 @@ def get_inject_js(sitekey: str) -> str:
         try {{
             if (window.__turnstileWidgetId !== null) return;
             var widgetId = window.turnstile.render('#__cf_turnstile_solver', {{
-                sitekey: '{sitekey}',
+                sitekey: {safe_sitekey},
                 callback: function(token) {{
                     window.__turnstileToken = token;
                     console.log('[Solver] Token received');
@@ -385,13 +445,14 @@ def get_inject_js(sitekey: str) -> str:
 
 def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
     """Navigate to target page, inject Turnstile, auto-solve, return token."""
-    global global_sb, solve_count
+    global global_sb, browser_solve_count, total_solves
 
     proxy_str = _get_proxy_str()
 
     try:
         sb = _ensure_browser(proxy_str, pageurl)
-        solve_count += 1
+        browser_solve_count += 1
+        total_solves += 1
 
         sb.wait_for_element("body", timeout=30)
 
@@ -409,7 +470,7 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
             time.sleep(0.5)
             try:
                 status = sb.execute_script(
-                    """(function(){
+                    """return (function(){
                         var pageToken = null;
                         var inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
                         for (var i = 0; i < inputs.length; i++) {
@@ -426,7 +487,7 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
                             cfWidgets: document.querySelectorAll('.cf-turnstile').length,
                             iframes: document.querySelectorAll('iframe').length
                         };
-                    })()"""
+                    })();"""
                 )
                 if status and status.get("token") and len(str(status["token"])) > 10:
                     logger.info("Token auto-granted during API load wait!")
@@ -450,10 +511,12 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
             logger.info("Token auto-granted (invisible solve)!")
             return _finish_success(token)
 
+        click_frame = "#__cf_turnstile_solver iframe" if not _page_has_widget(sb) else "iframe"
+
         # Strategy 1: SeleniumBase's UC GUI click (best on Linux/Xvfb).
-        logger.info("Strategy 1: Attempting uc_gui_click_captcha()...")
+        logger.info("Strategy 1: Attempting uc_gui_click_captcha(%s)...", click_frame)
         try:
-            sb.uc_gui_click_captcha()
+            sb.uc_gui_click_captcha(frame=click_frame)
             logger.info("uc_gui_click_captcha() completed")
             time.sleep(2)
             token = sb.execute_script(TOKEN_JS)
@@ -462,11 +525,15 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
                 return _finish_success(token)
         except Exception as exc:
             logger.warning("uc_gui_click_captcha() failed: %s", exc)
+            try:
+                sb.reconnect(0.5)
+            except Exception:
+                pass
 
         # Strategy 2: direct iframe click.
-        logger.info("Strategy 2: Attempting uc_click on iframe...")
+        logger.info("Strategy 2: Attempting uc_click(%s)...", click_frame)
         try:
-            sb.uc_click("iframe")
+            sb.uc_click(click_frame)
             logger.info("uc_click completed")
         except Exception as exc:
             logger.warning("uc_click failed: %s", exc)
@@ -480,7 +547,7 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
                     logger.info("SUCCESS! Token obtained in %.1fs", (i + 1) * 0.5)
                     return _finish_success(token)
 
-                error = sb.execute_script("window.__turnstileError || null")
+                error = sb.execute_script("return window.__turnstileError || null;")
                 if error:
                     logger.warning("Turnstile widget error: %s", error)
                     sb.execute_script(
@@ -489,21 +556,23 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
                             if (window.turnstile && window.__turnstileWidgetId !== null) {
                                 try { window.turnstile.reset(window.__turnstileWidgetId); } catch(e) {}
                             }
-                        })()"""
+                        })();"""
                     )
 
                 if i == 20:
                     logger.info("Retrying click on Turnstile widget...")
                     try:
-                        sb.uc_gui_click_captcha()
+                        sb.uc_gui_click_captcha(frame=click_frame)
                     except Exception:
                         try:
+                            sb.reconnect(0.5)
                             sb.uc_click("#__cf_turnstile_solver")
                         except Exception:
                             pass
             except Exception:
                 pass
 
+        _capture_diagnostics(sb, tag="timeout")
         logger.error("Timeout: No Turnstile token after 30s")
         raise Exception("Turnstile timeout")
 
@@ -562,10 +631,13 @@ def _solve_with_lock(sitekey: str, pageurl: str) -> dict:
 
 
 def _warmup_browser(pageurl: str) -> None:
+    global last_solve_at
     if not solve_lock.acquire(timeout=config.SOLVER_MAX_WAIT):
         raise SolveBusy()
     try:
+        last_solve_at = time.time()
         _ensure_browser(_get_proxy_str(), pageurl)
+        last_solve_at = time.time()
     finally:
         solve_lock.release()
 
@@ -586,14 +658,16 @@ def _get_mongo_db():
     if not config.MONGO_URI:
         return None
     if _mongo_client is None:
-        from pymongo import MongoClient
+        with _mongo_lock:
+            if _mongo_client is None:
+                from pymongo import MongoClient
 
-        _mongo_client = MongoClient(
-            config.MONGO_URI,
-            serverSelectionTimeoutMS=5000,
-            connectTimeoutMS=5000,
-            socketTimeoutMS=10000,
-        )
+                _mongo_client = MongoClient(
+                    config.MONGO_URI,
+                    serverSelectionTimeoutMS=5000,
+                    connectTimeoutMS=5000,
+                    socketTimeoutMS=10000,
+                )
     return _mongo_client[config.MONGO_DB]
 
 
@@ -637,7 +711,7 @@ def _mark_offline():
 async def heartbeat_loop():
     if not config.MONGO_URI:
         return
-    while True:
+    while not is_shutting_down:
         try:
             await asyncio.to_thread(_write_heartbeat)
         except Exception as exc:
@@ -664,7 +738,7 @@ def _claim_next_solver_request():
     from pymongo import ReturnDocument
 
     now_utc = datetime.now(timezone.utc)
-    cutoff = now_utc - timedelta(minutes=10)
+    cutoff = now_utc - timedelta(seconds=210)
     col = db[config.SOLVER_REQUESTS_COLLECTION]
     # Mark expired pending items failed cleanly before claiming
     try:
@@ -695,27 +769,33 @@ def _complete_solver_request(req_id, update_fields: dict):
 
 
 async def _run_solve_job(sitekey: str, pageurl: str, label: str) -> tuple[int, dict]:
-    if config.NETWORK_MODE == "xray":
-        ok = await xray_manager.ensure_running()
-        if not ok:
-            return 503, {"success": False, "error": "Xray tunnel unavailable"}
-
+    global active_jobs
+    active_jobs += 1
     try:
-        result = await run_in_threadpool(_solve_with_lock, sitekey, pageurl)
-    except SolveBusy:
-        return 429, {"success": False, "error": "Solver busy, try again later"}
+        if config.NETWORK_MODE == "xray":
+            ok = await xray_manager.ensure_running()
+            if not ok:
+                return 503, {"success": False, "error": "Xray tunnel unavailable"}
 
-    logger.info(
-        "%s solve finished: success=%s elapsed=%ss",
-        label,
-        result.get("success"),
-        result.get("elapsed_s"),
-    )
-    return (200 if result.get("success") else 503), result
+        try:
+            result = await run_in_threadpool(_solve_with_lock, sitekey, pageurl)
+        except SolveBusy:
+            return 429, {"success": False, "error": "Solver busy, try again later"}
+
+        logger.info(
+            "%s solve finished: success=%s elapsed=%ss",
+            label,
+            result.get("success"),
+            result.get("elapsed_s"),
+        )
+        return (200 if result.get("success") else 503), result
+    finally:
+        active_jobs = max(0, active_jobs - 1)
 
 
 async def db_queue_worker():
     """Poll MongoDB solver_requests queue so bots communicate without any public tunnel."""
+    global active_jobs
     if not config.MONGO_URI:
         return
     await asyncio.to_thread(_init_solver_requests_index)
@@ -736,20 +816,29 @@ async def db_queue_worker():
             req_id = req["_id"]
             action = str(req.get("action") or "solve").strip()
             logger.info("Picked up DB RPC job %s (action=%s)", req_id, action)
+            active_jobs += 1
+            try:
+                if action == "loginProxy":
+                    user = req.get("username") or config.SP_USERNAME_PROXY
+                    pwd = req.get("password") or config.SP_PASSWORD_PROXY
+                    status_code, body = await _execute_login_proxy(user, pwd)
+                else:
+                    raw_sk = req.get("sitekey") or config.SOCPUBLIC_SITEKEY
+                    raw_url = req.get("pageurl") or config.SOCPUBLIC_PAGEURL
+                    try:
+                        sitekey = _validate_sitekey(str(raw_sk))
+                        pageurl = _validate_public_http_url(str(raw_url))
+                    except HTTPException as exc:
+                        status_code, body = exc.status_code, {"success": False, "error": exc.detail}
+                    else:
+                        status_code, body = await _run_solve_job(sitekey, pageurl, f"db:{action}")
 
-            if action == "loginProxy":
-                user = req.get("username") or config.SP_USERNAME_PROXY
-                pwd = req.get("password") or config.SP_PASSWORD_PROXY
-                status_code, body = await _execute_login_proxy(user, pwd)
-            else:
-                sitekey = req.get("sitekey") or config.SOCPUBLIC_SITEKEY
-                pageurl = req.get("pageurl") or config.SOCPUBLIC_PAGEURL
-                status_code, body = await _run_solve_job(sitekey, pageurl, f"db:{action}")
-
-            ok = bool(body.get("success")) and status_code == 200
-            final_doc = dict(body)
-            final_doc["status"] = "done" if ok else "failed"
-            await asyncio.to_thread(_complete_solver_request, req_id, final_doc)
+                ok = bool(body.get("success")) and status_code == 200
+                final_doc = dict(body)
+                final_doc["status"] = "done" if ok else "failed"
+                await asyncio.to_thread(_complete_solver_request, req_id, final_doc)
+            finally:
+                active_jobs = max(0, active_jobs - 1)
         except Exception as exc:
             logger.error("DB queue worker error: %s", exc)
             await asyncio.sleep(1.0)
@@ -797,7 +886,9 @@ async def health(_=Depends(check_api_key)):
         "network_mode": config.NETWORK_MODE,
         "xray": xray_manager.status(),
         "browser_alive": browser_alive(),
-        "solve_count": solve_count,
+        "solve_count": browser_solve_count,
+        "total_solves": total_solves,
+        "active_jobs": active_jobs,
         "consecutive_failures": consecutive_failures,
         "last_solve_at": last_solve_at,
         "last_solve_success": last_solve_success,
@@ -825,26 +916,25 @@ async def solve(
     pageurl: str,
     _=Depends(check_api_key),
 ):
-    parsed = urlparse(pageurl)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(status_code=400, detail="pageurl must be an http(s) URL")
-    if len(pageurl) > 2048:
-        raise HTTPException(status_code=400, detail="pageurl is too long")
-    return await _solve_common(sitekey, pageurl, "generic")
+    clean_sitekey = _validate_sitekey(sitekey)
+    clean_url = _validate_public_http_url(pageurl)
+    return await _solve_common(clean_sitekey, clean_url, "generic")
 
 
 @app.get("/warmup")
 async def warmup(pageurl: Optional[str] = None, _=Depends(check_api_key)):
-    if config.NETWORK_MODE == "xray":
-        ok = await xray_manager.ensure_running()
-        if not ok:
-            return JSONResponse(
-                status_code=503,
-                content={"success": False, "error": "Xray tunnel unavailable"},
-            )
-
-    target = pageurl or config.SOCPUBLIC_PAGEURL
+    global active_jobs
+    target = _validate_public_http_url(pageurl) if pageurl else config.SOCPUBLIC_PAGEURL
+    active_jobs += 1
     try:
+        if config.NETWORK_MODE == "xray":
+            ok = await xray_manager.ensure_running()
+            if not ok:
+                return JSONResponse(
+                    status_code=503,
+                    content={"success": False, "error": "Xray tunnel unavailable"},
+                )
+
         await run_in_threadpool(_warmup_browser, target)
         return {"success": True, "browser_alive": browser_alive()}
     except SolveBusy:
@@ -856,6 +946,8 @@ async def warmup(pageurl: Optional[str] = None, _=Depends(check_api_key)):
         return JSONResponse(
             status_code=503, content={"success": False, "error": str(exc)}
         )
+    finally:
+        active_jobs = max(0, active_jobs - 1)
 
 
 async def _submit_socpublic_login(username: str, password: str, token: str) -> dict:
@@ -975,7 +1067,7 @@ async def _submit_socpublic_login(username: str, password: str, token: str) -> d
             logger.error("No cookies received in response")
             return {"success": False, "error": "No cookies captured from login"}
 
-        # Verify on /account/tasks
+        # Verify strictly on /account/tasks (reject 409, Cloudflare challenges, non-Inertia HTML, exceptions)
         verify_headers = dict(base_headers)
         verify_headers.update({
             "X-Inertia": "true",
@@ -991,102 +1083,123 @@ async def _submit_socpublic_login(username: str, password: str, token: str) -> d
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as v_resp:
                 v_url = str(v_resp.url)
-                if v_resp.status in (401, 403, 419) or "/auth/" in v_url:
-                    return {"success": False, "error": f"Verification failed (status={v_resp.status}, url={v_url})"}
+                v_body = await v_resp.text(errors="ignore")
+                v_low = v_body.lower()
+                cf_blocked = any(
+                    ind in v_low
+                    for ind in ("just a moment", "cf_chl_opt", "challenge-platform", "cf-turnstile-response")
+                )
+                if v_resp.status != 200 or "/auth/" in v_url or cf_blocked:
+                    return {
+                        "success": False,
+                        "error": f"Verification failed (status={v_resp.status}, url={v_url}, cf={cf_blocked})",
+                    }
+                v_page = _extract_inertia(v_body)
+                v_props = (v_page or {}).get("props") or {}
+                if "tasks" not in v_props and not (isinstance(v_props.get("auth"), dict) and v_props["auth"].get("user")):
+                    return {
+                        "success": False,
+                        "error": "Verification failed: authenticated Inertia tasks payload missing",
+                    }
         except Exception as exc:
-            logger.warning("Cookie verification error: %s (continuing)", exc)
+            logger.error("Cookie verification error: %s", exc)
+            return {"success": False, "error": f"Cookie verification failed: {exc}"}
 
         jar_cookies = session.cookie_jar.filter_cookies(sp_url)
-        cookie_str = (
-            "; ".join(f"{k}={m.value}" for k, m in jar_cookies.items())
-            if jar_cookies
-            else "; ".join(cookie_parts)
-        )
+        if not jar_cookies or "socpublic-session" not in jar_cookies:
+            return {"success": False, "error": "Authenticated socpublic-session cookie missing after login"}
+        cookie_str = "; ".join(f"{k}={m.value}" for k, m in jar_cookies.items())
         return {"success": True, "cookie": cookie_str}
 
 
 async def _execute_login_proxy(user: str, pwd: str) -> tuple[int, dict]:
+    global active_jobs, last_solve_at
     if not user or not pwd:
         return 400, {
             "success": False,
-            "error": "Missing proxy username or password (pass via query/body or set SP_USERNAME_PROXY/SP_PASSWORD_PROXY)",
+            "error": "Missing proxy username or password (pass via POST JSON body or set SP_USERNAME_PROXY/SP_PASSWORD_PROXY)",
         }
 
-    if config.NETWORK_MODE == "xray":
-        ok = await xray_manager.ensure_running()
-        if not ok:
-            return 503, {"success": False, "error": "Xray tunnel unavailable"}
-
+    active_jobs += 1
     try:
-        solve_result = await run_in_threadpool(
-            _solve_with_lock, config.SOCPUBLIC_SITEKEY, config.SOCPUBLIC_PAGEURL
-        )
-    except SolveBusy:
-        return 429, {"success": False, "error": "Solver busy, try again later"}
+        last_solve_at = time.time()
+        if config.NETWORK_MODE == "xray":
+            ok = await xray_manager.ensure_running()
+            if not ok:
+                return 503, {"success": False, "error": "Xray tunnel unavailable"}
 
-    if not solve_result.get("success") or not solve_result.get("token"):
-        return 503, {
-            "success": False,
-            "error": "Failed to obtain Turnstile token",
-            "solve_result": solve_result,
-        }
-
-    token = solve_result["token"]
-    logger.info("Turnstile token acquired. Submitting proxy login...")
-
-    login_result = await _submit_socpublic_login(user, pwd, token)
-    if not login_result.get("success"):
-        return 401, login_result
-
-    cookie_str = login_result["cookie"]
-    saved_to_db = False
-    if config.MONGO_URI:
         try:
-            db = _get_mongo_db()
-            now_utc = datetime.now(timezone.utc)
-            db["session_cookies"].update_one(
-                {"_id": "proxy"},
-                {
-                    "$set": {
-                        "cookie": cookie_str,
-                        "updated_at": now_utc,
-                        "is_expired": False,
-                        "source": "solver_loginProxy",
-                    }
-                },
-                upsert=True,
+            solve_result = await run_in_threadpool(
+                _solve_with_lock, config.SOCPUBLIC_SITEKEY, config.SOCPUBLIC_PAGEURL
             )
-            db["bot_data"].update_one(
-                {"_id": "reboot_counter"},
-                {"$set": {"reboot_count_proxy": 0, "updated_at": now_utc}},
-                upsert=True,
-            )
-            saved_to_db = True
-            logger.info("Saved proxy cookie to MongoDB (session_cookies._id='proxy').")
-        except Exception as db_exc:
-            logger.warning("Failed to save proxy cookie to MongoDB: %s", db_exc)
+        except SolveBusy:
+            return 429, {"success": False, "error": "Solver busy, try again later"}
 
-    return 200, {
-        "success": True,
-        "cookie": cookie_str,
-        "saved_to_db": saved_to_db,
-        "solve_elapsed_s": solve_result.get("elapsed_s"),
-    }
+        if not solve_result.get("success") or not solve_result.get("token"):
+            return 503, {
+                "success": False,
+                "error": "Failed to obtain Turnstile token",
+                "solve_result": solve_result,
+            }
+
+        token = solve_result["token"]
+        logger.info("Turnstile token acquired. Submitting proxy login...")
+
+        login_result = await _submit_socpublic_login(user, pwd, token)
+        last_solve_at = time.time()
+        if not login_result.get("success"):
+            return 502, login_result
+
+        cookie_str = login_result["cookie"]
+        saved_to_db = False
+        if config.MONGO_URI:
+            try:
+                db = _get_mongo_db()
+                now_utc = datetime.now(timezone.utc)
+                db["session_cookies"].update_one(
+                    {"_id": "proxy"},
+                    {
+                        "$set": {
+                            "cookie": cookie_str,
+                            "updated_at": now_utc,
+                            "is_expired": False,
+                            "source": "solver_loginProxy",
+                        }
+                    },
+                    upsert=True,
+                )
+                db["bot_data"].update_one(
+                    {"_id": "settings"},
+                    {"$set": {"reboot_count_proxy": 0, "updated_at": now_utc}},
+                    upsert=True,
+                )
+                saved_to_db = True
+                logger.info("Saved proxy cookie to MongoDB (session_cookies._id='proxy').")
+            except Exception as db_exc:
+                logger.warning("Failed to save proxy cookie to MongoDB: %s", db_exc)
+
+        return 200, {
+            "success": True,
+            "cookie": cookie_str,
+            "saved_to_db": saved_to_db,
+            "solve_elapsed_s": solve_result.get("elapsed_s"),
+        }
+    finally:
+        active_jobs = max(0, active_jobs - 1)
 
 
-@app.api_route("/loginProxy", methods=["GET", "POST"])
+@app.post("/loginProxy")
 async def login_proxy(request: Request, _=Depends(check_api_key)):
     """Solve Turnstile and log into Socpublic via proxy, saving cookie to DB."""
-    user = request.query_params.get("username")
-    pwd = request.query_params.get("password")
-    if request.method == "POST":
-        try:
-            body_json = await request.json()
-            if isinstance(body_json, dict):
-                user = body_json.get("username") or user
-                pwd = body_json.get("password") or pwd
-        except Exception:
-            pass
+    user = None
+    pwd = None
+    try:
+        body_json = await request.json()
+        if isinstance(body_json, dict):
+            user = body_json.get("username")
+            pwd = body_json.get("password")
+    except Exception:
+        pass
 
     if not user:
         user = config.SP_USERNAME_PROXY
@@ -1116,11 +1229,6 @@ async def _trigger_clean_exit(reason: str = "idle"):
     except Exception:
         pass
     xray_manager.stop_xray()
-    try:
-        import subprocess
-        subprocess.run(["pkill", "-f", "cloudflared"], check=False)
-    except Exception:
-        pass
     logger.info("Auto-shutdown complete. Exiting runner process cleanly.")
     os._exit(0)
 
@@ -1135,21 +1243,21 @@ async def auto_shutdown_loop():
         config.AUTO_SHUTDOWN_INITIAL_TIMEOUT,
         config.AUTO_SHUTDOWN_IDLE_TIMEOUT,
     )
-    while True:
+    while not is_shutting_down:
         await asyncio.sleep(10)
         if is_shutting_down:
             break
-        if solve_lock.locked():
+        if active_jobs > 0 or solve_lock.locked():
             continue
 
         now = time.time()
         # Case 1: Runner started, but no requests arrived within initial timeout
-        if solve_count == 0 and (now - service_started_at > config.AUTO_SHUTDOWN_INITIAL_TIMEOUT):
+        if total_solves == 0 and last_solve_at == 0 and (now - service_started_at > config.AUTO_SHUTDOWN_INITIAL_TIMEOUT):
             await _trigger_clean_exit("initial_timeout_no_solves")
             break
 
-        # Case 2: Solved at least once, and idle for post-solve timeout
-        if solve_count > 0 and last_solve_at > 0 and (now - last_solve_at > config.AUTO_SHUTDOWN_IDLE_TIMEOUT):
+        # Case 2: Solved or warmed up at least once, and idle for post-solve timeout
+        if (total_solves > 0 or last_solve_at > 0) and last_solve_at > 0 and (now - last_solve_at > config.AUTO_SHUTDOWN_IDLE_TIMEOUT):
             await _trigger_clean_exit("post_solve_idle")
             break
 
@@ -1160,15 +1268,17 @@ async def shutdown_endpoint(_=Depends(check_api_key)):
     async def _do():
         await asyncio.sleep(1)
         await _trigger_clean_exit("explicit_shutdown_api")
-    asyncio.create_task(_do())
+    t = asyncio.create_task(_do())
+    _BG_TASKS.add(t)
+    t.add_done_callback(_BG_TASKS.discard)
     return {"status": "shutting_down"}
 
 
 # ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
-@app.on_event("startup")
-async def _startup():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
     logger.info(
         "Solver service starting (version=%s, network_mode=%s)",
         config.VERSION,
@@ -1176,30 +1286,40 @@ async def _startup():
     )
     if not config.SOLVER_API_KEY:
         logger.warning(
-            "SOLVER_API_KEY is not set - API authentication is DISABLED (local dev only)"
+            "SOLVER_API_KEY is not set - remote requests rejected with 503 (local loopback allowed)"
         )
     if config.NETWORK_MODE == "xray":
         logger.info("Xray is on-demand and will start with the first solve request")
-    asyncio.create_task(xray_manager.idle_monitor(lambda: solve_lock.locked()))
-    asyncio.create_task(browser_idle_monitor())
-    asyncio.create_task(heartbeat_loop())
-    asyncio.create_task(db_queue_worker())
-    asyncio.create_task(auto_shutdown_loop())
-
-
-@app.on_event("shutdown")
-async def _shutdown():
-    logger.info("Solver service shutting down")
+    bg_coros = [
+        xray_manager.idle_monitor(lambda: active_jobs > 0 or solve_lock.locked()),
+        browser_idle_monitor(),
+        heartbeat_loop(),
+        db_queue_worker(),
+        auto_shutdown_loop(),
+    ]
+    for coro in bg_coros:
+        task = asyncio.create_task(coro)
+        _BG_TASKS.add(task)
+        task.add_done_callback(_BG_TASKS.discard)
     try:
-        await run_in_threadpool(close_browser)
-    except Exception:
-        pass
-    xray_manager.stop_xray()
-    if config.MONGO_URI:
+        yield
+    finally:
+        logger.info("Solver service shutting down")
+        for task in list(_BG_TASKS):
+            task.cancel()
         try:
-            await asyncio.to_thread(_mark_offline)
+            await run_in_threadpool(close_browser)
         except Exception:
             pass
+        xray_manager.stop_xray()
+        if config.MONGO_URI:
+            try:
+                await asyncio.to_thread(_mark_offline)
+            except Exception:
+                pass
+
+
+app.router.lifespan_context = lifespan
 
 
 if __name__ == "__main__":

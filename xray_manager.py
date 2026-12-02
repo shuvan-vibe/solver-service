@@ -268,7 +268,7 @@ async def start_xray(vless_config: dict) -> bool:
         vless_config["port"],
     )
 
-    log_file = open(config.XRAY_LOG_PATH, "ab")
+    log_file = open(config.XRAY_LOG_PATH, "wb")
     try:
         _process = subprocess.Popen(
             [config.XRAY_BINARY, "run", "-c", config.XRAY_CONFIG_PATH],
@@ -445,17 +445,22 @@ async def ensure_running() -> bool:
         ok = await test_proxy_connection()
         _proxy_available = ok
         _last_used = time.time() if ok else 0.0
-        if ok:
-            logger.info("Xray tunnel is ready")
-        return ok
+        if not ok:
+            stop_xray()
+            return False
+        logger.info("Xray tunnel is ready")
+        return True
 
 
 async def stop_if_idle(busy_check=None) -> None:
     if busy_check and busy_check():
         return
-    if is_running() and _last_used and time.time() - _last_used > config.XRAY_IDLE_TIMEOUT:
-        logger.info("Xray idle for %ss - stopping tunnel", config.XRAY_IDLE_TIMEOUT)
-        stop_xray()
+    async with _lock:
+        if busy_check and busy_check():
+            return
+        if is_running() and _last_used and time.time() - _last_used > config.XRAY_IDLE_TIMEOUT:
+            logger.info("Xray idle for %ss - stopping tunnel", config.XRAY_IDLE_TIMEOUT)
+            stop_xray()
 
 
 async def idle_monitor(busy_check=None) -> None:

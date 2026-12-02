@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: solver-service
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   run-solver:
@@ -159,6 +159,14 @@ jobs:
             exit 1
           fi
 
+      - name: Wait for solver auto-shutdown
+        run: |
+          echo "Solver is running (PID: $SOLVER_PID). Monitoring until auto-shutdown..."
+          while kill -0 "$SOLVER_PID" 2>/dev/null; do
+            sleep 5
+          done
+          echo "Solver has shut down cleanly. Workflow complete."
+
       - name: Upload solve diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -168,11 +176,3 @@ jobs:
             solve-test.json
             solver.log
           if-no-files-found: ignore
-
-      - name: Wait for solver auto-shutdown
-        run: |
-          echo "Solver is running (PID: $SOLVER_PID). Monitoring until auto-shutdown..."
-          while kill -0 "$SOLVER_PID" 2>/dev/null; do
-            sleep 5
-          done
-          echo "Solver has shut down cleanly. Workflow complete."

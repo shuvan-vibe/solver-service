@@ -45,13 +45,15 @@ ENV LC_ALL=en_US.UTF-8
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-download Chromium drivers at build time.
-RUN sbase get chromedriver --path && sbase get uc_driver --path || true
+# Pre-download Chromium browser + UC drivers at build time.
+RUN sbase get chromium && sbase get chromedriver --path && sbase get uc_driver --path
 
 # Bundle Xray so cold starts do not need a download.
 ARG XRAY_VERSION=1.8.7
+ARG TARGETARCH=amd64
 RUN mkdir -p /app/vendor/xray \
-    && curl -L "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-64.zip" -o /tmp/xray.zip \
+    && XRAY_ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64-v8a" || echo "64") \
+    && curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-${XRAY_ARCH}.zip" -o /tmp/xray.zip \
     && unzip -o /tmp/xray.zip xray -d /app/vendor/xray \
     && chmod +x /app/vendor/xray/xray \
     && rm -f /tmp/xray.zip

@@ -1,0 +1,11 @@
+.env
+.env.*
+.git
+.gitignore
+.venv
+__pycache__/
+*.py[cod]
+downloaded_files/
+*.log
+*.png
+solve-test.json

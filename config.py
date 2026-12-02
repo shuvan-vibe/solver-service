@@ -19,7 +19,7 @@ def _int(name: str, default: int) -> int:
 # --- API / SERVICE ---
 VERSION = "1.0.0"
 PORT = _int("PORT", 8080)
-SOLVER_API_KEY = os.getenv("SOLVER_API_KEY", "").strip()
+SOLVER_API_KEY = (os.getenv("SOLVER_API_KEY") or os.getenv("SOLVER_SERVICE_API_KEY") or "").strip()
 SOLVER_MAX_RETRIES = _int("SOLVER_MAX_RETRIES", 2)
 SOLVER_MAX_WAIT = _int("SOLVER_MAX_WAIT", 180)
 SOLVER_HEADLESS = _bool("SOLVER_HEADLESS", False)
