@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import time
 import zipfile
@@ -79,9 +80,92 @@ def get_xray_download_url():
     )
 
 
+def _parse_json_profile(entry: dict):
+    """Parse an Xray JSON profile dict (e.g. RichiVPN/Happ subscription item)."""
+    if not isinstance(entry, dict):
+        return None
+    outbounds = entry.get("outbounds") or []
+    proxy_outbounds = [
+        ob for ob in outbounds
+        if isinstance(ob, dict) and ob.get("protocol") not in ("freedom", "blackhole", "dns", None)
+    ]
+    if not proxy_outbounds:
+        return None
+    for ob in proxy_outbounds:
+        net = ((ob.get("streamSettings") or {}).get("network") or "tcp").lower()
+        if net == "xhttp":
+            return None
+    by_tag = {ob.get("tag"): ob for ob in proxy_outbounds if ob.get("tag")}
+    primary = by_tag.get("proxy") or proxy_outbounds[0]
+    dialer_tag = ((primary.get("streamSettings") or {}).get("sockopt") or {}).get("dialerProxy")
+    entry_ob = by_tag.get(dialer_tag) or primary
+    vnext = ((entry_ob.get("settings") or {}).get("vnext") or [{}])[0]
+    host = str(vnext.get("address") or "").strip()
+    port = int(vnext.get("port") or 443)
+    if not host or host in ("192.0.2.1", "127.0.0.1", "0.0.0.0"):
+        return None
+    name = str(entry.get("remarks") or entry.get("name") or f"{host}:{port}").strip()
+    return {"kind": "json_profile", "name": name, "host": host, "port": port, "_json_config": entry}
+
+
+def _build_sanitized_json_config(raw_entry: dict) -> dict:
+    """Force all local SOCKS/HTTP traffic through primary proxy outbound (no client direct split-tunneling)."""
+    outbounds = []
+    proxy_tags = set()
+    for ob in (raw_entry.get("outbounds") or []):
+        if not isinstance(ob, dict):
+            continue
+        proto = ob.get("protocol")
+        if proto in ("dns", "freedom", "blackhole"):
+            continue
+        ob_copy = json.loads(json.dumps(ob))
+        if not ob_copy.get("tag") and not proxy_tags:
+            ob_copy["tag"] = "proxy"
+        if ob_copy.get("tag"):
+            proxy_tags.add(ob_copy["tag"])
+        outbounds.append(ob_copy)
+
+    if outbounds and "proxy" not in proxy_tags:
+        outbounds[0]["tag"] = "proxy"
+
+    outbounds.extend([
+        {"tag": "direct", "protocol": "freedom", "settings": {}},
+        {"tag": "block", "protocol": "blackhole", "settings": {}},
+    ])
+
+    return {
+        "log": {"loglevel": "warning"},
+        "dns": {"servers": ["1.1.1.1", "8.8.8.8"]},
+        "inbounds": [
+            {
+                "tag": "socks-in",
+                "port": config.XRAY_SOCKS_PORT,
+                "listen": "127.0.0.1",
+                "protocol": "socks",
+                "settings": {"auth": "noauth", "udp": True},
+            },
+            {
+                "tag": "http-in",
+                "port": config.XRAY_HTTP_PORT,
+                "listen": "127.0.0.1",
+                "protocol": "http",
+                "settings": {},
+            },
+        ],
+        "outbounds": outbounds,
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [{"type": "field", "outboundTag": "proxy", "port": "0-65535"}],
+        },
+    }
+
+
 def parse_vless_url(vless_url: str):
-    """Parse a vless:// URL into the fields needed by the Xray config."""
+    """Parse a vless:// URL or JSON Xray profile into the fields needed by the Xray config."""
     try:
+        vless_url = (vless_url or "").strip()
+        if vless_url.startswith("{"):
+            return _parse_json_profile(json.loads(vless_url))
         if not vless_url.startswith("vless://"):
             return None
         url = vless_url[8:]
@@ -99,13 +183,17 @@ def parse_vless_url(vless_url: str):
             query_string = ""
         host, port = host_port.rsplit(":", 1)
         params = parse_qs(query_string)
+        net = params.get("type", ["tcp"])[0]
+        if net.lower() == "xhttp":
+            return None
         return {
+            "kind": "vless",
             "uuid": uuid,
             "host": host,
             "port": int(port),
             "name": fragment or "Unknown",
             "security": params.get("security", ["none"])[0],
-            "type": params.get("type", ["tcp"])[0],
+            "type": net,
             "flow": params.get("flow", [""])[0],
             "sni": params.get("sni", [""])[0],
             "fp": params.get("fp", ["chrome"])[0],
@@ -123,6 +211,8 @@ def parse_vless_url(vless_url: str):
 
 
 def generate_xray_config(vless_config: dict) -> dict:
+    if vless_config.get("kind") == "json_profile" and vless_config.get("_json_config"):
+        return _build_sanitized_json_config(vless_config["_json_config"])
     security = (vless_config.get("security") or "none").lower()
     network = (vless_config.get("type") or "tcp").lower()
 
@@ -356,55 +446,73 @@ async def test_proxy_connection(retries: int = 2) -> bool:
 # ---------------------------------------------------------------------------
 # Subscription support (optional)
 # ---------------------------------------------------------------------------
-async def fetch_subscription_config() -> str:
-    """Fetch XRAY_SUBSCRIPTION_URL and pick a vless:// line."""
+async def fetch_subscription_config():
+    """Fetch XRAY_SUBSCRIPTION_URL (JSON array or base64/plain vless://) and return best parsed config."""
     if not config.XRAY_SUBSCRIPTION_URL:
-        return ""
+        return None
 
+    clean_url = config.XRAY_SUBSCRIPTION_URL.split("#")[0].strip()
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(
-                config.XRAY_SUBSCRIPTION_URL,
+                clean_url,
+                headers={"User-Agent": "Happ/4.7.2"},
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 if resp.status != 200:
                     logger.error("Subscription fetch failed: HTTP %s", resp.status)
-                    return ""
+                    return None
                 text = (await resp.text(errors="ignore")).strip()
     except Exception as exc:
         logger.error("Subscription fetch error: %s", exc)
-        return ""
+        return None
 
-    # Many providers return base64-encoded lists.
-    if "vless://" not in text:
+    if not text.startswith(("[", "{")) and "vless://" not in text:
         try:
-            decoded = base64.b64decode(text + "===").decode("utf-8", errors="ignore")
-            if "vless://" in decoded:
+            decoded = base64.b64decode(text + "===").decode("utf-8", errors="ignore").strip()
+            if decoded:
                 text = decoded
         except Exception:
             pass
 
-    links = [line.strip() for line in text.splitlines() if line.strip().startswith("vless://")]
-    if not links:
-        logger.error("Subscription contained no vless:// links")
-        return ""
+    configs = []
+    if text.lstrip().startswith(("[", "{")):
+        parsed = json.loads(text)
+        entries = parsed if isinstance(parsed, list) else [parsed]
+        for entry in entries:
+            cfg = _parse_json_profile(entry)
+            if cfg:
+                configs.append(cfg)
+    else:
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("vless://"):
+                cfg = parse_vless_url(line)
+                if cfg:
+                    configs.append(cfg)
+
+    if not configs:
+        logger.error("Subscription contained no compatible Xray configs")
+        return None
 
     preferred = config.XRAY_PREFERRED_SERVER.lower()
-    if preferred:
-        for link in links:
-            name = unquote(link.rsplit("#", 1)[-1]).lower() if "#" in link else ""
-            if preferred in name:
-                logger.info("Selected subscription server: %s", name)
-                return link
 
-    logger.info("Using first subscription server")
-    return links[0]
+    def _prio(cfg):
+        nl = (cfg.get("name") or "").lower()
+        is_pref = bool(preferred and preferred in nl)
+        is_ru = any(k in nl for k in ("россия", "🇷🇺", "russia", "moscow", "spb")) or bool(re.search(r"\bru\b", nl))
+        is_premium = ("premium" in nl) or ("подписк" in nl)
+        return (0 if is_pref else 1, 0 if is_ru else 1, 1 if is_premium else 0)
+
+    configs.sort(key=_prio)
+    logger.info("Selected subscription server: %s", configs[0].get("name"))
+    return configs[0]
 
 
-async def resolve_vless_config() -> str:
+async def resolve_vless_config():
     global _cached_vless
     if config.XRAY_VLESS_CONFIG:
-        return config.XRAY_VLESS_CONFIG
+        return parse_vless_url(config.XRAY_VLESS_CONFIG)
     if _cached_vless:
         return _cached_vless
     _cached_vless = await fetch_subscription_config()
@@ -429,14 +537,9 @@ async def ensure_running() -> bool:
         if not await download_xray():
             return False
 
-        vless = await resolve_vless_config()
-        if not vless:
-            logger.error("No XRAY_VLESS_CONFIG or subscription available")
-            return False
-
-        parsed = parse_vless_url(vless)
+        parsed = await resolve_vless_config()
         if not parsed:
-            logger.error("Failed to parse VLESS config")
+            logger.error("No XRAY_VLESS_CONFIG or subscription available")
             return False
 
         if not await start_xray(parsed):
