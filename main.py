@@ -296,8 +296,24 @@ def _finish_failure():
 # ---------------------------------------------------------------------------
 # Turnstile injection / solve
 # ---------------------------------------------------------------------------
+def _is_cdp_mode(sb) -> bool:
+    try:
+        if hasattr(sb, "is_cdp_mode_active"):
+            return bool(sb.is_cdp_mode_active())
+    except Exception:
+        pass
+    return bool(getattr(sb, "cdp", None))
+
+
+def _eval_js(sb, expr: str):
+    """Evaluate a JS expression in either SeleniumBase CDP Mode or classic WebDriver mode."""
+    if _is_cdp_mode(sb):
+        return sb.execute_script(expr)
+    return sb.execute_script(f"return ({expr});")
+
+
 TOKEN_JS = """
-return (function(){
+(function(){
     // 1. Our injected widget's callback.
     if (window.__turnstileToken) return window.__turnstileToken;
     // 2. The page's own Cloudflare widget writes the token here.
@@ -313,11 +329,11 @@ return (function(){
         } catch(e) {}
     }
     return null;
-})();
+})()
 """
 
 PAGE_STATE_JS = """
-return (function(){
+(function(){
     var inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
     var values = [];
     for (var i = 0; i < inputs.length; i++) values.push(!!inputs[i].value);
@@ -341,7 +357,7 @@ return (function(){
         responseInputsFilled: values,
         iframes: iframes
     };
-})();
+})()
 """
 
 
@@ -349,12 +365,13 @@ def _page_has_widget(sb) -> bool:
     """True when the target page renders its own Turnstile widget."""
     try:
         return bool(
-            sb.execute_script(
-                """return (function(){
+            _eval_js(
+                sb,
+                """(function(){
                     return !!document.querySelector('.cf-turnstile')
                         || !!document.querySelector('input[name="cf-turnstile-response"]')
                         || !!document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                })();"""
+                })()""",
             )
         )
     except Exception:
@@ -371,7 +388,7 @@ def _capture_diagnostics(sb, tag: str = "timeout") -> None:
         logger.warning("Diagnostics screenshot failed: %s", exc)
 
     try:
-        logger.info("Page state: %s", sb.execute_script(PAGE_STATE_JS))
+        logger.info("Page state: %s", _eval_js(sb, PAGE_STATE_JS))
     except Exception as exc:
         logger.warning("Page state dump failed: %s", exc)
 
@@ -462,8 +479,9 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
         for attempt in range(40):  # up to 20s
             time.sleep(0.5)
             try:
-                status = sb.execute_script(
-                    """return (function(){
+                status = _eval_js(
+                    sb,
+                    """(function(){
                         var pageToken = null;
                         var inputs = document.querySelectorAll('input[name="cf-turnstile-response"]');
                         for (var i = 0; i < inputs.length; i++) {
@@ -480,7 +498,7 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
                             cfWidgets: document.querySelectorAll('.cf-turnstile').length,
                             iframes: document.querySelectorAll('iframe').length
                         };
-                    })();"""
+                    })()""",
                 )
                 if status and status.get("token") and len(str(status["token"])) > 10:
                     logger.info("Token auto-granted during API load wait!")
@@ -499,7 +517,7 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
         if not api_loaded:
             logger.warning("Turnstile API slow to load - continuing anyway...")
 
-        token = sb.execute_script(TOKEN_JS)
+        token = _eval_js(sb, TOKEN_JS)
         if token and len(str(token)) > 10:
             logger.info("Token auto-granted (invisible solve)!")
             return _finish_success(token)
@@ -512,7 +530,7 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
             sb.uc_gui_click_captcha(frame=click_frame)
             logger.info("uc_gui_click_captcha() completed")
             time.sleep(2)
-            token = sb.execute_script(TOKEN_JS)
+            token = _eval_js(sb, TOKEN_JS)
             if token and len(str(token)) > 10:
                 logger.info("Token obtained via uc_gui_click_captcha!")
                 return _finish_success(token)
@@ -535,12 +553,12 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
         for i in range(60):
             time.sleep(0.5)
             try:
-                token = sb.execute_script(TOKEN_JS)
+                token = _eval_js(sb, TOKEN_JS)
                 if token and len(str(token)) > 10:
                     logger.info("SUCCESS! Token obtained in %.1fs", (i + 1) * 0.5)
                     return _finish_success(token)
 
-                error = sb.execute_script("return window.__turnstileError || null;")
+                error = _eval_js(sb, "window.__turnstileError || null")
                 if error:
                     logger.warning("Turnstile widget error: %s", error)
                     sb.execute_script(
