@@ -362,20 +362,65 @@ PAGE_STATE_JS = """
 
 
 def _page_has_widget(sb) -> bool:
-    """True when the target page renders its own Turnstile widget."""
+    """True when the target page renders its own Turnstile widget (excluding our injected one)."""
     try:
         return bool(
             _eval_js(
                 sb,
                 """(function(){
-                    return !!document.querySelector('.cf-turnstile')
-                        || !!document.querySelector('input[name="cf-turnstile-response"]')
-                        || !!document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+                    var els = document.querySelectorAll(
+                        '.cf-turnstile, input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]'
+                    );
+                    for (var i = 0; i < els.length; i++) {
+                        if (!els[i].closest('#__cf_turnstile_solver')) return true;
+                    }
+                    return false;
                 })()""",
             )
         )
     except Exception:
         return False
+
+
+def _switch_to_turnstile_if_needed(sb) -> None:
+    """Click 'Change captcha type' if the page defaults to another captcha (e.g. reCAPTCHA)."""
+    if _page_has_widget(sb):
+        return
+    try:
+        clicked = _eval_js(
+            sb,
+            """(function(){
+                var candidates = document.querySelectorAll('button, a, [role="button"], span, div, p');
+                var match = null;
+                for (var i = 0; i < candidates.length; i++) {
+                    var el = candidates[i];
+                    if (!(el.offsetWidth || el.offsetHeight)) continue;
+                    var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
+                    if (txt === 'change captcha type') {
+                        match = el;
+                    }
+                }
+                if (match) {
+                    match.click();
+                    return true;
+                }
+                return false;
+            })()""",
+        )
+    except Exception as exc:
+        logger.warning("Failed to check/click 'Change captcha type': %s", exc)
+        return
+
+    if not clicked:
+        return
+
+    logger.info("Clicked 'Change captcha type' button; waiting for Turnstile widget...")
+    for _ in range(16):  # up to 8s
+        time.sleep(0.5)
+        if _page_has_widget(sb):
+            logger.info("Native Turnstile widget appeared after switching captcha type.")
+            return
+    logger.warning("Turnstile widget did not appear within 8s after clicking 'Change captcha type'.")
 
 
 def _capture_diagnostics(sb, tag: str = "timeout") -> None:
@@ -466,13 +511,19 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
 
         sb.wait_for_element("body", timeout=30)
 
-        logger.info("Injecting Turnstile widget (sitekey=%s)...", sitekey)
-        try:
-            sb.execute_script(get_inject_js(sitekey))
-        except Exception as exc:
-            logger.error("Failed to inject widget: %s", exc)
-            _finish_failure()
-            return None
+        _switch_to_turnstile_if_needed(sb)
+        native_widget = _page_has_widget(sb)
+
+        if native_widget:
+            logger.info("Page already has a native Turnstile widget; skipping injection.")
+        else:
+            logger.info("Injecting Turnstile widget (sitekey=%s)...", sitekey)
+            try:
+                sb.execute_script(get_inject_js(sitekey))
+            except Exception as exc:
+                logger.error("Failed to inject widget: %s", exc)
+                _finish_failure()
+                return None
 
         logger.info("Waiting for Turnstile API to load...")
         api_loaded = False
@@ -508,7 +559,7 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
                     logger.info("Turnstile API loaded after %.1fs", (attempt + 1) * 0.5)
                     time.sleep(3)  # let the iframe render
                     break
-                if attempt == 10 and status and not status.get("injected"):
+                if attempt == 10 and not native_widget and status and not status.get("injected"):
                     logger.warning("Injection lost - re-injecting Turnstile widget...")
                     sb.execute_script(get_inject_js(sitekey))
             except Exception:
@@ -522,7 +573,11 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
             logger.info("Token auto-granted (invisible solve)!")
             return _finish_success(token)
 
-        click_frame = "#__cf_turnstile_solver iframe" if not _page_has_widget(sb) else "iframe"
+        click_frame = (
+            'iframe[src*="challenges.cloudflare.com"]'
+            if _page_has_widget(sb)
+            else "#__cf_turnstile_solver iframe"
+        )
 
         # Strategy 1: SeleniumBase's UC GUI click (best on Linux/Xvfb).
         logger.info("Strategy 1: Attempting uc_gui_click_captcha(%s)...", click_frame)
@@ -577,7 +632,7 @@ def solve_turnstile(sitekey: str, pageurl: str) -> Optional[str]:
                     except Exception:
                         try:
                             sb.reconnect(0.5)
-                            sb.uc_click("#__cf_turnstile_solver")
+                            sb.uc_click(click_frame if native_widget else "#__cf_turnstile_solver")
                         except Exception:
                             pass
             except Exception:
