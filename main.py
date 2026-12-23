@@ -362,17 +362,17 @@ PAGE_STATE_JS = """
 
 
 def _page_has_widget(sb) -> bool:
-    """True when the target page renders its own Turnstile widget (excluding our injected one)."""
+    """True when the target page renders its own Turnstile iframe (excluding our injected one)."""
     try:
         return bool(
             _eval_js(
                 sb,
                 """(function(){
-                    var els = document.querySelectorAll(
-                        '.cf-turnstile, input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]'
-                    );
-                    for (var i = 0; i < els.length; i++) {
-                        if (!els[i].closest('#__cf_turnstile_solver')) return true;
+                    var frames = document.querySelectorAll('iframe[src*="challenges.cloudflare.com"]');
+                    for (var i = 0; i < frames.length; i++) {
+                        if (!frames[i].closest('#__cf_turnstile_solver') && (frames[i].offsetWidth || frames[i].offsetHeight)) {
+                            return true;
+                        }
                     }
                     return false;
                 })()""",
@@ -383,44 +383,63 @@ def _page_has_widget(sb) -> bool:
 
 
 def _switch_to_turnstile_if_needed(sb) -> None:
-    """Click 'Change captcha type' if the page defaults to another captcha (e.g. reCAPTCHA)."""
+    """Click 'Change captcha type' (EN/RU) if the page defaults to another captcha (e.g. reCAPTCHA)."""
     if _page_has_widget(sb):
         return
     try:
-        clicked = _eval_js(
+        clicked_text = _eval_js(
             sb,
             """(function(){
+                var phrases = [
+                    'change captcha type',
+                    'сменить тип капчи',
+                    'изменить тип капчи',
+                    'сменить капчу',
+                    'другая капча'
+                ];
+                var hasRecaptcha = !!document.querySelector('iframe[src*="recaptcha"]');
                 var candidates = document.querySelectorAll('button, a, [role="button"], span, div, p');
-                var match = null;
+                var exactMatch = null;
+                var fuzzyMatch = null;
                 for (var i = 0; i < candidates.length; i++) {
                     var el = candidates[i];
                     if (!(el.offsetWidth || el.offsetHeight)) continue;
                     var txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                    if (txt === 'change captcha type') {
-                        match = el;
+                    if (!txt || txt.length > 60) continue;
+                    if (phrases.indexOf(txt) !== -1) {
+                        exactMatch = el;
+                    } else if (
+                        hasRecaptcha
+                        && el.matches('button, a, [role="button"]')
+                        && (txt.indexOf('captcha') !== -1 || txt.indexOf('капч') !== -1)
+                    ) {
+                        fuzzyMatch = el;
                     }
                 }
-                if (match) {
-                    match.click();
-                    return true;
+                var target = exactMatch || fuzzyMatch;
+                if (target) {
+                    var label = (target.innerText || target.textContent || '').trim();
+                    target.click();
+                    return label;
                 }
-                return false;
+                return null;
             })()""",
         )
     except Exception as exc:
         logger.warning("Failed to check/click 'Change captcha type': %s", exc)
         return
 
-    if not clicked:
+    if not clicked_text:
+        logger.info("No 'Change captcha type' button found on page.")
         return
 
-    logger.info("Clicked 'Change captcha type' button; waiting for Turnstile widget...")
+    logger.info("Clicked captcha switch button (%r); waiting for Turnstile iframe...", clicked_text)
     for _ in range(16):  # up to 8s
         time.sleep(0.5)
         if _page_has_widget(sb):
-            logger.info("Native Turnstile widget appeared after switching captcha type.")
+            logger.info("Native Turnstile iframe appeared after switching captcha type.")
             return
-    logger.warning("Turnstile widget did not appear within 8s after clicking 'Change captcha type'.")
+    logger.warning("Turnstile iframe did not appear within 8s after clicking %r.", clicked_text)
 
 
 def _capture_diagnostics(sb, tag: str = "timeout") -> None:
